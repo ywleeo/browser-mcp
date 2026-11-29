@@ -1341,6 +1341,9 @@ function interactionDialogVisualState(tab, screenshotState, dialog) {
  * The threshold is deliberately generous: it must not cut short a slow but healthy
  * capture, while still clearing a stuck one within a single stuck session.
  */
+// How long Fetch.disable may hold up a detach before we detach anyway.
+const DETACH_GRACE_MS = 1000;
+
 const INTERACTION_DEBUGGER_IDLE_MS = 3 * 60 * 1000;
 
 async function sweepStaleInteractionDebuggers() {
@@ -1360,8 +1363,16 @@ async function closeInteractionDebugger(session) {
   if (!debuggerSession) return;
   interactionDebuggers.delete(session);
   if (debuggerSession.listener) chrome.debugger.onEvent.removeListener(debuggerSession.listener);
+  // Fetch.disable is a courtesy: it stops interception before detaching. It must not be
+  // able to block the detach itself, though. On a stalled target that command can stay
+  // pending forever, and since the session is already out of the map, a pending disable
+  // would leave the debugger attached with nothing tracking it — every later attach on
+  // that tab would then fail. Bound it, and always attempt the detach.
   try {
-    await chrome.debugger.sendCommand(debuggerSession.target, "Fetch.disable", {});
+    await Promise.race([
+      chrome.debugger.sendCommand(debuggerSession.target, "Fetch.disable", {}),
+      new Promise((resolve) => setTimeout(resolve, DETACH_GRACE_MS)),
+    ]);
   } catch {}
   try {
     await chrome.debugger.detach(debuggerSession.target);
@@ -1392,45 +1403,6 @@ async function attachInteractionDebugger(tabId) {
 }
 
 /** Resolve or create the one managed interaction tab for a bridge session. */
-/**
- * Close comment windows this worker previously opened and no longer owns.
- *
- * A comment collection creates an isolated window. If the call is abandoned (the MCP
- * client times out, the socket drops mid-collection) the window stays behind, and every
- * such leftover tab keeps holding a chrome.debugger attachment point. Later collections
- * then fail to attach and time out too, so the residue compounds until the tools stop
- * working until the browser is restarted.
- *
- * Only windows that are single-tab, on the given host, and not owned by a live session
- * qualify, so a tab the user opened themselves is never touched.
- */
-async function reclaimStaleCommentWindows(hostSuffix) {
-  await commentSessionHydration;
-  const liveTabs = new Set();
-  const liveWindows = new Set();
-  for (const session of commentSessions.values()) {
-    if (session.tabId != null) liveTabs.add(session.tabId);
-    if (session.windowId != null) liveWindows.add(session.windowId);
-  }
-  let windows;
-  try {
-    windows = await chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
-  } catch {
-    return;
-  }
-  const escapedHost = String(hostSuffix).replace(/\./g, "\\.");
-  const hostPattern = new RegExp(`^https?://([a-z0-9-]+\.)*${escapedHost}/`, "i");
-  for (const win of windows || []) {
-    if (liveWindows.has(win.id)) continue;
-    const tabs = win.tabs || [];
-    if (tabs.length !== 1) continue;
-    const only = tabs[0];
-    if (only?.id == null || liveTabs.has(only.id)) continue;
-    if (!hostPattern.test(String(only.url || ""))) continue;
-    await chrome.windows.remove(win.id).catch(() => {});
-  }
-}
-
 async function interactionTab(state, requestedSession, action, requestedUrl) {
   await interactionHydration;
   const session = `${state.port}:${String(requestedSession || "default")}`;
@@ -2904,7 +2876,6 @@ async function runXhsComments(state, args, reply) {
         reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
         return;
       }
-      await reclaimStaleCommentWindows("xiaohongshu.com");
       const createdWindow = await chrome.windows.create({
         url: "https://www.xiaohongshu.com/explore",
         focused: false,
@@ -3961,7 +3932,6 @@ async function runDouyinComments(state, args, reply) {
         reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
         return;
       }
-      await reclaimStaleCommentWindows("douyin.com");
       const createdWindow = await chrome.windows.create({
         url: "https://www.douyin.com/",
         focused: false,
