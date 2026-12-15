@@ -311,16 +311,17 @@ own signed pagination requests. In the result, `complete` means every discovered
 reached its terminal page; `limit_reached` means `max_comments` truncated the collection;
 `pages_fetched` and `scrolls` help diagnose the run.
 
-A popular post's comment stream can take minutes to scroll — longer than any MCP client is willing
-to wait in one call — so a single call doesn't try to finish: when `time_budget_seconds` (default
-40s) elapses the collection **suspends instead of failing**, returning the newly gathered comments and
-a `session_id`. Call again with the same `url` plus that `session_id` to resume from where it
-stopped, without re-gathering already-collected comments:
+Scrolling a popular thread can take several minutes. Each call returns its batch when
+`time_budget_seconds` expires (40 seconds by default). Check `session_id` before resuming.
 
-- `budget_exhausted` means the run wrapped up at the budget; the data is complete and usable, just not
-  fully collected yet.
-- A non-empty `session_id` means you can resume; an empty one means it's done (finished, hit the cap,
-  or the stream bottomed out).
+- `budget_exhausted=true` means the call ran out of time. The thread may still have more comments.
+- A suspended session returns a `session_id` when it has collected comments or an overlay still
+  blocks the page. Resume with the original URL, options and ID.
+- If the initial tab lookup times out, retry with the same `session_id` before its original expiry.
+  A failed lookup does not reset the idle timer. Closing the tab or moving it to another window
+  invalidates the ID.
+- If the budget expires without comments or a blocking overlay, the collector closes its tab
+  and returns no cursor. Start a new call with a larger budget to try again.
 - `collected_total` is the session's cumulative count; compare with `total` to gauge progress.
 - Each call's `items` holds only the **newly** collected comments; merge them yourself.
 
@@ -333,8 +334,9 @@ fewer times, but make sure the MCP client's single-call timeout (commonly 60s) l
 `site_engagement` requires a post `url`, an `action` (`like` or `collect`) and the desired
 `enabled` state. Set it to `false` to undo the action. Xiaohongshu accepts an existing
 `session`. Douyin rejects a session argument. Obtain explicit user confirmation immediately
-before changing account state. A matching state skips input. If input was sent and the
-outcome is uncertain, observe the page before taking any further action.
+before changing account state. Douyin checks the post and control again after queueing and on
+hover. If the requested state already matches, the tool skips the click and returns `changed=false`.
+If input was sent and the outcome is uncertain, observe the page before taking any further action.
 
 ### Extension troubleshooting
 
@@ -388,6 +390,9 @@ sessions are temporary by default, and `default` is kept open. Set
 session, pass its name and a URL to `browser_snapshot` and use the fresh screenshot.
 Pages can load concurrently. Input that needs focus runs one action at a time.
 
+Moving a managed tab to another window frees its slot. Closing the original session leaves
+the moved tab open.
+
 After scrolling or expanding content, call `browser_read(session="form", extract="text")`
 to read the current page without navigating. Pass either `session` or `url`. Session reads share the
 tab's action queue and return an immutable snapshot that `browser_read_page` can paginate. Set
@@ -399,6 +404,9 @@ The extension's service worker console records `browser tab` lifecycle events an
 also records text extraction and snapshot storage timings.
 
 ### Waiting for a page condition
+
+Without `wait_for`, the extension waits up to 14 seconds for a new navigation to load and up to
+4 seconds after a click or scroll. Rendering, capture and response delivery take additional time.
 
 Visual tools accept a condition such as `wait_for={"kind":"text_visible","value":"Order received"}`.
 The other kinds are `selector_visible`, `selector_enabled`, and `url_contains`. DOM conditions read

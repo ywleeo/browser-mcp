@@ -140,7 +140,7 @@ Claude 或 Codex 至少一个客户端真实完成 `tools/list` 和 `browser_sta
   - `text`：可见文本。
   - `raw`：rendered HTML。
   - `xhr`：页面加载期间 fetch/XHR response。
-- 保留 30 秒未达到 `complete` 时返回已渲染 DOM 的容错，并在结果中标记 `load_timed_out`。
+- 页面在加载等待上限内未达到 `complete` 时返回已渲染 DOM，并在结果中标记 `load_timed_out`。
 - 实现 URL policy：scheme、hostname、IP、DNS 和 redirect 校验。
 - 实现不可变 snapshot store：
   - 最多 32 个快照。

@@ -36,12 +36,12 @@ packages = ["src/browser_mcp"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "extension/background.js" = "browser_mcp/extension/background.js"
-"extension/background_tabs.js" = "browser_mcp/extension/background_tabs.js"
 "extension/comment_collector.js" = "browser_mcp/extension/comment_collector.js"
 "extension/comment_overlay.js" = "browser_mcp/extension/comment_overlay.js"
 "extension/comment_sessions.js" = "browser_mcp/extension/comment_sessions.js"
 "extension/content_bridge.js" = "browser_mcp/extension/content_bridge.js"
 "extension/content_inject.js" = "browser_mcp/extension/content_inject.js"
+"extension/core" = "browser_mcp/extension/core"
 "extension/douyin_comments.js" = "browser_mcp/extension/douyin_comments.js"
 "extension/douyin_content_bridge.js" = "browser_mcp/extension/douyin_content_bridge.js"
 "extension/douyin_content_inject.js" = "browser_mcp/extension/douyin_content_inject.js"

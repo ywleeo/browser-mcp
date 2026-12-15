@@ -153,6 +153,8 @@ async def run_mock_site_extension(manager: BridgeManager, connected: asyncio.Eve
         connected.set()
         async for raw_message in websocket:
             message = json.loads(raw_message)
+            if message.get("type") in {"xhs.fetch", "xhs.mutate", "bilibili.fetch"}:
+                assert isinstance(message.get("deadline_ms"), int)
             if message.get("type") == "ping":
                 await websocket.send(json.dumps({"type": "pong", "id": message.get("id")}))
             elif message.get("type") == "xhs.fetch":
@@ -525,6 +527,7 @@ async def test_fetch_request_and_redirect_policy_round_trip(tmp_path: Path) -> N
             "extract": "readability",
             "wait_ms": 0,
         }
+        assert isinstance(fetches[0]["deadline_ms"], int)
         assert isinstance(fetches[1]["deadline_ms"], int)
     finally:
         extension_task.cancel()
@@ -608,4 +611,40 @@ async def test_visual_interaction_round_trip_validates_image_and_page_state(
     finally:
         extension_task.cancel()
         await asyncio.gather(extension_task, return_exceptions=True)
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_canceled_request_notifies_only_its_original_worker(tmp_path: Path) -> None:
+    """Cancel an in-flight read without closing the authenticated connection."""
+    settings = AppSettings(
+        bridge_port=reserve_free_port(), bridge_port_pool_size=1, data_dir=tmp_path
+    )
+    manager = BridgeManager(settings)
+    await manager.start()
+    try:
+        installed = manager.installed
+        assert installed is not None
+        uri = f"ws://127.0.0.1:{settings.bridge_port}{BRIDGE_PATH}"
+        async with connect(uri, origin=CHROME_EXTENSION_ORIGIN) as socket:
+            await socket.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "version": "0.15.1",
+                        "token": installed.token,
+                        "buildId": installed.build_id,
+                    }
+                )
+            )
+            assert json.loads(await socket.recv())["type"] == "hello_ack"
+            task = asyncio.create_task(manager.fetch(BrowserReadRequest(session="cancel")))
+            command = json.loads(await asyncio.wait_for(socket.recv(), 2))
+            assert command["type"] == "browser.fetch"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancel = json.loads(await asyncio.wait_for(socket.recv(), 2))
+            assert cancel == {"type": "browser.cancel", "id": command["id"]}
+    finally:
         await manager.close()

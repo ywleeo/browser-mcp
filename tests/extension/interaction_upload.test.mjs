@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { setImmediate as flush } from "node:timers/promises";
+import { OperationBudget } from "../../extension/core/operation_budget.js";
 import { executeUpload } from "../../extension/interaction_upload.js";
 
 const TARGET = { tabId: 1 };
@@ -30,7 +32,7 @@ function mockChrome(handlers) {
       },
     },
   };
-  return { calls, emit, methods: () => calls.map((call) => call.method) };
+  return { calls, emit, listeners, methods: () => calls.map((call) => call.method) };
 }
 
 /** Build the evaluate/getProperties/callFunctionOn replies for a list of file inputs. */
@@ -136,6 +138,39 @@ test("a control that builds its input on click is driven with the chooser interc
   );
   assert.deepEqual(interception.map((call) => call.params.enabled), [true, false]);
 });
+
+for (const fault of ["detach", "cancel", "timeout"]) {
+  test("chooser " + fault + " removes its listener and disables interception once", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+    const controller = new AbortController();
+    const chrome = mockChrome({
+      "Page.createIsolatedWorld": { executionContextId: 7 },
+      "Runtime.evaluate": ({ expression }) => expression.includes("input[type='file']")
+        ? { result: {} } : { result: { objectId: "array-anchor" } },
+      "Runtime.getProperties": { result: [{ name: "0", value: { objectId: "button-1" } }] },
+      "DOM.getBoxModel": { model: { border: [0, 0, 20, 0, 20, 20, 0, 20] } },
+      "Input.dispatchMouseEvent": () => {
+        if (fault === "detach") throw new Error("debugger detached");
+      },
+    });
+    const budget = new OperationBudget(30_000, controller.signal);
+    const pending = assert.rejects(
+      executeUpload(TARGET, { paths: FILES, element_id: "e1" }, FRAMES, budget),
+      { detach: /detached/, cancel: /canceled/, timeout: /file chooser timed out/ }[fault],
+    );
+    await flush();
+    assert.equal(chrome.listeners.size, fault === "detach" ? 0 : 1);
+    if (fault === "cancel") controller.abort(new Error("canceled"));
+    if (fault === "timeout") t.mock.timers.tick(5000);
+    await pending;
+    assert.equal(chrome.listeners.size, 0);
+    t.mock.timers.tick(6000);
+    await flush();
+    assert.deepEqual(chrome.calls.filter((call) => call.method === "Page.setInterceptFileChooserDialog")
+      .map((call) => call.params.enabled), [true, false]);
+    assert(!chrome.methods().includes("DOM.setFileInputFiles"));
+  });
+}
 
 test("interception is lifted even when the upload itself fails", async () => {
   const chrome = mockChrome({

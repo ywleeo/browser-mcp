@@ -1,21 +1,6 @@
 /** Advance the real Xiaohongshu results list until the requested response arrives. */
 
-import { trackBackgroundTab } from "./background_tabs.js";
 import { observePage } from "./interaction_confirmation.js";
-
-/** Give visibility-dependent feeds an active tab without focusing the user's window. */
-export async function openXhsSearchWindow(port) {
-  const created = await chrome.windows.create({
-    url: "about:blank", focused: false, type: "normal", width: 1280, height: 900,
-  });
-  const tab = created.tabs?.[0];
-  if (tab?.id == null) {
-    if (created.id != null) await chrome.windows.remove(created.id).catch(() => {});
-    throw new Error("Chrome did not create a rendered background tab");
-  }
-  trackBackgroundTab(tab.id, port);
-  return tab;
-}
 
 /** Scroll only the search feed on the approved document. Executed in the isolated world. */
 function advanceSearchFeed() {
@@ -77,7 +62,7 @@ export function createXhsSearch(page) {
     },
 
     /** Keep one tab and one deadline for all intermediate pages. */
-    async read(tabId, timeoutMs) {
+    async read(tabId, timeoutMs, signal) {
       const status = await observePage(async () => {
         if (error) throw new Error(error);
         if (result) return true;
@@ -88,7 +73,7 @@ export function createXhsSearch(page) {
           });
         }
         return false;
-      }, timeoutMs, null);
+      }, timeoutMs, null, false, signal);
       if (status !== "matched") {
         throw new Error(`XHS search timed out waiting for page ${page}, last page ${lastPage}`);
       }

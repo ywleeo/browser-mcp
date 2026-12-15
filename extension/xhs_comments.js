@@ -1,5 +1,7 @@
 /** Xiaohongshu thread adapter for signed responses, rendered reply buttons and wheel input. */
 
+import { boundedChrome } from "./core/operation_budget.js";
+import { acquireDebugger } from "./core/debugger_lifecycle.js";
 import { xhsNoteUrl } from "./xhs_note.js";
 
 /** Add comment ids from one API record and its inline replies to the collected set. */
@@ -95,15 +97,31 @@ function advanceXhsComments(expectedId, _direction, attempted, expandReplies) {
 }
 
 /** Scroll the actual panel through the tab's existing debugger attachment. */
-async function scrollXhsComments(debugTarget, ui, loop) {
+async function scrollXhsComments(debugTarget, ui, loop, deadline = Infinity, signal) {
   const wheelDelta = Math.max(320, Math.floor(Number(ui.clientHeight || 0) * 0.75));
-  await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", {
+  const wheel = {
     type: "mouseWheel",
     x: Number(ui.wheelX),
     y: Number(ui.wheelY),
     deltaX: 0,
     deltaY: wheelDelta * loop.scrollDirection,
-  });
+  };
+  /** Retry only a detached wheel command. Never repeat an expansion or an ambiguous timeout. */
+  async function sendWheel() {
+    signal?.throwIfAborted();
+    if (Date.now() >= deadline) return;
+    await boundedChrome(chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", wheel),
+      Math.min(5000, deadline - Date.now()), "XHS comment scroll", signal);
+  }
+  try {
+    await sendWheel();
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!/not attached|detached while handling/i.test(String(error?.message || error))) throw error;
+    if (Date.now() >= deadline) return;
+    await acquireDebugger(debugTarget, { timeout: deadline - Date.now() });
+    await sendWheel();
+  }
 }
 
 /** Bind a validated note to the shared collector without exposing its access token in logs. */

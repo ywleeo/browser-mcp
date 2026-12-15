@@ -527,8 +527,9 @@ def register_site_tools(
         """Collect Xiaohongshu or Douyin comments and replies within a time budget.
 
         Set expand_replies=false to scroll without opening nested threads. Inline replies
-        can still be returned. Resume a budget stop with the same URL, options and session_id
-        within five minutes. For an overlay, inspect the attached screenshot, report the visible
+        can still be returned. Resume within five minutes with the same URL and options only
+        when session_id is present. An empty timeout without an overlay closes the tab.
+        For an overlay, inspect the attached screenshot, report the visible
         issue to the user and follow overlay.guidance. Continue unaffected work. Resume a
         blocked thread after clearance without replaying the triggering click.
         Each call returns new items and the cumulative collected_total.

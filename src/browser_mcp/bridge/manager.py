@@ -421,22 +421,21 @@ class BridgeManager:
         ):
             payload["focus_before_input"] = True
         click_status = None
+        sent = False
         try:
-            async with self._send_lock:
-                if (
-                    message_type == "browser.interact"
-                    or (message_type == "browser.fetch" and "session" in args)
-                    or message_type == "xhs.mutate"
-                ):
-                    payload["deadline_ms"] = int((time() + timeout_seconds) * 1000)
-                if message_type == "browser.interact" and action == "click":
-                    click_status = BrowserActionStatus(
-                        input="unknown",
-                        condition="not_checked" if args.get("wait_for") else "not_requested",
-                        action_id=cast("str | None", args.get("action_id")),
-                    )
-                await connection.send(json.dumps(payload))
-            return await asyncio.wait_for(future, timeout_seconds)
+            # Queueing for the socket and every extension stage share this wall-clock budget.
+            payload["deadline_ms"] = int((time() + timeout_seconds) * 1000)
+            async with asyncio.timeout(timeout_seconds):
+                async with self._send_lock:
+                    if message_type == "browser.interact" and action == "click":
+                        click_status = BrowserActionStatus(
+                            input="unknown",
+                            condition="not_checked" if args.get("wait_for") else "not_requested",
+                            action_id=cast("str | None", args.get("action_id")),
+                        )
+                    await connection.send(json.dumps(payload))
+                    sent = True
+                return await future
         except ConnectionClosed as error:
             raise BridgeRequestError(
                 "extension connection closed while sending request", click_status
@@ -451,6 +450,16 @@ class BridgeManager:
             raise
         finally:
             self._pending_requests.pop(request_id, None)
+            if sent and future.cancelled():
+                # Best effort on the original socket only. Older workers ignore this message.
+                try:
+                    async with asyncio.timeout(0.25):
+                        async with self._send_lock:
+                            await connection.send(
+                                json.dumps({"type": "browser.cancel", "id": request_id})
+                            )
+                except (ConnectionClosed, TimeoutError):
+                    LOGGER.debug("bridge.cancel_not_delivered id=%s", request_id)
 
     def _resolve_request(self, message: dict[str, object]) -> None:
         """Resolve exactly one pending command from a typed extension result message."""

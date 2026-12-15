@@ -114,39 +114,40 @@ class ExtensionBundle:
     @staticmethod
     def _source_files() -> list[tuple[Path, bytes]]:
         """Read every packaged extension resource in deterministic path order."""
+        source_names = (
+            "background.js",
+            "comment_collector.js",
+            "comment_overlay.js",
+            "comment_sessions.js",
+            "content_bridge.js",
+            "content_inject.js",
+            "core/debugger_lifecycle.js",
+            "core/operation_budget.js",
+            "core/tab_manager.js",
+            "core/task_scheduler.js",
+            "douyin_comments.js",
+            "douyin_content_bridge.js",
+            "douyin_content_inject.js",
+            "interaction_confirmation.js",
+            "interaction_upload.js",
+            "manifest.json",
+            "options.html",
+            "options.js",
+            "xhs_comments.js",
+            "xhs_note.js",
+            "xhs_search.js",
+            "zhihu_api.js",
+        )
         project_root = discover_project_root()
         if project_root is not None:
             source_dir = project_root / "extension"
-            source_names = (
-                "background.js",
-                "background_tabs.js",
-                "comment_collector.js",
-                "comment_overlay.js",
-                "comment_sessions.js",
-                "content_bridge.js",
-                "content_inject.js",
-                "douyin_comments.js",
-                "douyin_content_bridge.js",
-                "douyin_content_inject.js",
-                "interaction_confirmation.js",
-                "interaction_upload.js",
-                "manifest.json",
-                "options.html",
-                "options.js",
-                "xhs_comments.js",
-                "xhs_note.js",
-                "xhs_search.js",
-                "zhihu_api.js",
-            )
             if all((source_dir / name).is_file() for name in source_names):
                 return [(Path(name), (source_dir / name).read_bytes()) for name in source_names]
 
         root = files("browser_mcp.extension")
-        resources: list[tuple[Path, bytes]] = []
-        for child in sorted(root.iterdir(), key=lambda item: item.name):
-            if child.is_file() and child.name != "__init__.py":
-                resources.append((Path(child.name), child.read_bytes()))
-        return resources
+        return [
+            (Path(name), root.joinpath(*Path(name).parts).read_bytes()) for name in source_names
+        ]
 
     @staticmethod
     def _fingerprint(source_files: list[tuple[Path, bytes]]) -> str:

@@ -7,6 +7,7 @@ import { commentOverlayGuard, commentPanelObscured } from "../../extension/comme
 /** Provide only the scoped APIs required to observe the collector's own window. */
 function fixture(t, { observations, attached = false, fail = false, navigate = false }) {
   const original = globalThis.chrome;
+  t.mock.timers.enable({ apis: ["Date"], now: 10_000 });
   t.after(() => { globalThis.chrome = original; });
   const session = { tabId: 42, windowId: 7, platform: "test" };
   const expected = new URL("https://example.org/post/123");
@@ -29,10 +30,11 @@ function fixture(t, { observations, attached = false, fail = false, navigate = f
     },
   };
   const guard = commentOverlayGuard(session, {
-    expected, panel: ".stream", deadline: Date.now(), debuggerAttached: attached,
+    expected, panel: ".stream", deadline: Date.now() + 500, debuggerAttached: attached,
     /** Simulate a capture failure or navigation between the two ownership checks. */
     async capture({ tabId }) {
       events.push(["capture", tabId]);
+      t.mock.timers.tick(500);
       if (fail) throw new Error("detached");
       if (navigate) tab.url = "https://example.org/post/456";
       return { data: "jpeg" };

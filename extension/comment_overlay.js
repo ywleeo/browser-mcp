@@ -1,5 +1,8 @@
 /** Detect comment obstructions and return one ephemeral viewport image to the calling agent. */
 
+import { OperationBudget } from "./core/operation_budget.js";
+import { acquireDebugger, releaseDebugger } from "./core/debugger_lifecycle.js";
+
 /** Run in the tab's isolated world. Ignore embedded media and dialogs hosting the post itself. */
 export function commentPanelObscured(panelSelector) {
   const panel = document.querySelector(panelSelector);
@@ -33,11 +36,11 @@ export function commentPanelObscured(panelSelector) {
 }
 
 /** Bind evidence to the exact tab, window and post. Never fall back to the user's active tab. */
-async function captureOverlay(session, expected, capture, debuggerAttached) {
+async function captureOverlay(session, expected, capture, debuggerAttached, deadline, budget) {
   const target = { tabId: session.tabId };
   /** Check again after capture so a concurrent navigation cannot leak a different page. */
   async function samePost() {
-    const tab = await chrome.tabs.get(session.tabId);
+    const tab = await budget.run("comment tab lookup", () => chrome.tabs.get(session.tabId));
     const url = new URL(tab.url);
     return tab.windowId === session.windowId && !tab.pendingUrl
       && url.origin === expected.origin && url.pathname.replace(/\/$/, "") === expected.pathname;
@@ -46,35 +49,37 @@ async function captureOverlay(session, expected, capture, debuggerAttached) {
   try {
     if (!await samePost()) return null;
     if (!debuggerAttached) {
-      await chrome.debugger.attach(target, "1.3");
+      await acquireDebugger(target, { timeout: deadline - Date.now() });
       attachedHere = true;
     }
-    const shot = await capture(target);
+    const shot = await capture(target, Math.min(5000, deadline - Date.now()));
     return await samePost() ? shot.data : null;
   } catch {
     // Preserve the cursor and partial batch even if Chrome refuses to capture this surface.
     return null;
   } finally {
-    if (attachedHere) await chrome.debugger.detach(target).catch(() => {});
+    if (attachedHere) await releaseDebugger(target);
   }
 }
 
 /** Keep evidence local to one call, outside the persisted session and the normal scroll path. */
-export function commentOverlayGuard(session, { expected, panel, capture, debuggerAttached, deadline }) {
+export function commentOverlayGuard(session, {
+  expected, panel, capture, debuggerAttached, deadline, budget = new OperationBudget(deadline + 5000),
+}) {
   let overlay = null;
 
   /** Check the current document without scrolling, navigating or replaying a previous click. */
   async function obscured() {
-    const [frame] = await chrome.scripting.executeScript({
+    const [frame] = await budget.run("comment overlay check", () => chrome.scripting.executeScript({
       target: { tabId: session.tabId }, func: commentPanelObscured, args: [panel],
-    });
+    }));
     return frame.result === true;
   }
 
   /** Save the incident before waiting briefly for transient overlays to disappear on their own. */
   async function check(detected = false) {
     if (!detected && !await obscured()) return false;
-    const data = await captureOverlay(session, expected, capture, debuggerAttached);
+    const data = await captureOverlay(session, expected, capture, debuggerAttached, deadline, budget);
     overlay = { status: "blocked", screenshot_data: data };
     const wait = Math.min(1200, deadline - Date.now());
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));

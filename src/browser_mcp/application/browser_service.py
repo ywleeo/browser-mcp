@@ -134,8 +134,7 @@ class BrowserService:
         warnings = payload.warnings
         if payload.load_timed_out:
             warnings = (
-                "Page did not reach complete within 30000ms; "
-                "content is a rendered timeout snapshot.",
+                "Page loading timed out. This snapshot contains the content rendered so far.",
                 *warnings,
             )
         snapshot = await self._snapshots.create(

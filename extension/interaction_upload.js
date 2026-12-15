@@ -12,6 +12,9 @@
  *    the real input as a backendNodeId instead -- even one that was never inserted in the DOM.
  */
 
+import { OperationBudget } from "./core/operation_budget.js";
+import { sendDebuggerCommand } from "./core/debugger_lifecycle.js";
+
 const FILE_INPUT_SELECTOR = "input[type='file']";
 const FILE_CHOOSER_TIMEOUT_MS = 5000;
 const SHADOW_ROOT_WALK = `
@@ -77,14 +80,14 @@ const DESCRIBE_INPUT_FUNCTION = `function () {
 
 /** Return the remote handles an expression produced, one per array element. */
 async function evaluateHandles(debuggerTarget, contextId, expression) {
-  const evaluation = await chrome.debugger.sendCommand(debuggerTarget, "Runtime.evaluate", {
+  const evaluation = await sendDebuggerCommand(debuggerTarget, "Runtime.evaluate", {
     expression,
     contextId,
     returnByValue: false,
   });
   const arrayObjectId = evaluation?.result?.objectId;
   if (!arrayObjectId) return [];
-  const properties = await chrome.debugger.sendCommand(debuggerTarget, "Runtime.getProperties", {
+  const properties = await sendDebuggerCommand(debuggerTarget, "Runtime.getProperties", {
     objectId: arrayObjectId,
     ownProperties: true,
   });
@@ -100,7 +103,7 @@ async function collectFileInputs(debuggerTarget, frames, elementId) {
   for (const frame of frames) {
     let contextId;
     try {
-      const world = await chrome.debugger.sendCommand(debuggerTarget, "Page.createIsolatedWorld", {
+      const world = await sendDebuggerCommand(debuggerTarget, "Page.createIsolatedWorld", {
         frameId: frame.id,
         worldName: "browser-mcp-upload",
       });
@@ -118,7 +121,7 @@ async function collectFileInputs(debuggerTarget, frames, elementId) {
     for (const objectId of objectIds) {
       let description = {};
       try {
-        const described = await chrome.debugger.sendCommand(
+        const described = await sendDebuggerCommand(
           debuggerTarget,
           "Runtime.callFunctionOn",
           { objectId, functionDeclaration: DESCRIBE_INPUT_FUNCTION, returnByValue: true },
@@ -200,7 +203,7 @@ async function resolveAnchorHandle(debuggerTarget, frames, elementId) {
   for (const frame of frames) {
     let contextId;
     try {
-      const world = await chrome.debugger.sendCommand(debuggerTarget, "Page.createIsolatedWorld", {
+      const world = await sendDebuggerCommand(debuggerTarget, "Page.createIsolatedWorld", {
         frameId: frame.id,
         worldName: "browser-mcp-upload",
       });
@@ -222,11 +225,11 @@ async function resolveAnchorHandle(debuggerTarget, frames, elementId) {
 /** Return the viewport centre CDP reports for one element, scrolled into view first. */
 async function anchorClickPoint(debuggerTarget, objectId) {
   try {
-    await chrome.debugger.sendCommand(debuggerTarget, "DOM.scrollIntoViewIfNeeded", { objectId });
+    await sendDebuggerCommand(debuggerTarget, "DOM.scrollIntoViewIfNeeded", { objectId });
   } catch {
     // The helper is experimental; a control already in view still clicks correctly without it.
   }
-  const { model } = await chrome.debugger.sendCommand(debuggerTarget, "DOM.getBoxModel", {
+  const { model } = await sendDebuggerCommand(debuggerTarget, "DOM.getBoxModel", {
     objectId,
   });
   const quad = model?.border || model?.content;
@@ -238,41 +241,44 @@ async function anchorClickPoint(debuggerTarget, objectId) {
   return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
 }
 
-/** Resolve on the next intercepted file chooser for this tab, or reject on timeout. */
-function awaitFileChooser(debuggerTarget, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const listener = (source, method, params) => {
-      if (method !== "Page.fileChooserOpened") return;
-      if (source?.tabId != null && source.tabId !== debuggerTarget.tabId) return;
-      clearTimeout(timer);
-      chrome.debugger.onEvent.removeListener(listener);
-      resolve(params || {});
+/** Listen before the click, but start the rejecting wait only once the click has succeeded. */
+async function openFileChooser(debuggerTarget, point, budget) {
+  let listener;
+  const opened = new Promise((resolve) => {
+    listener = (source, method, params) => {
+      if (method === "Page.fileChooserOpened" && source?.tabId === debuggerTarget.tabId) {
+        resolve(params || {});
+      }
     };
-    const timer = setTimeout(() => {
-      chrome.debugger.onEvent.removeListener(listener);
-      reject(new Error("the control did not open a file chooser within 5s"));
-    }, timeoutMs);
-    chrome.debugger.onEvent.addListener(listener);
   });
+  chrome.debugger.onEvent.addListener(listener);
+  try {
+    await dispatchTrustedClick(debuggerTarget, point, budget);
+    return await budget.run("file chooser", () => opened, FILE_CHOOSER_TIMEOUT_MS);
+  } finally {
+    chrome.debugger.onEvent.removeListener(listener);
+  }
 }
 
 /** Send one trusted click, matching the pointer sequence the visual click path uses. */
-async function dispatchTrustedClick(debuggerTarget, point) {
+async function dispatchTrustedClick(debuggerTarget, point, budget) {
+  budget.check();
   const position = { x: Number(point.x), y: Number(point.y) };
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchMouseEvent", {
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchMouseEvent", {
     type: "mouseMoved",
     button: "none",
     buttons: 0,
     ...position,
   });
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchMouseEvent", {
+  budget.check();
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchMouseEvent", {
     type: "mousePressed",
     button: "left",
     buttons: 1,
     clickCount: 1,
     ...position,
   });
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchMouseEvent", {
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchMouseEvent", {
     type: "mouseReleased",
     button: "left",
     buttons: 0,
@@ -287,7 +293,7 @@ async function dispatchTrustedClick(debuggerTarget, point) {
  * The interception has to be lifted again in every outcome: while it is on, Chrome suppresses
  * the picker for the user too, so leaking it would silently break their own upload buttons.
  */
-async function uploadViaFileChooser(debuggerTarget, frames, elementId, files) {
+async function uploadViaFileChooser(debuggerTarget, frames, elementId, files, budget) {
   const objectId = await resolveAnchorHandle(debuggerTarget, frames, elementId);
   if (!objectId) {
     throw new Error(
@@ -299,14 +305,12 @@ async function uploadViaFileChooser(debuggerTarget, frames, elementId, files) {
   if (!point) {
     throw new Error(`element ${elementId} has no clickable box, so its chooser cannot be opened`);
   }
-  await chrome.debugger.sendCommand(debuggerTarget, "Page.setInterceptFileChooserDialog", {
+  budget.check();
+  await sendDebuggerCommand(debuggerTarget, "Page.setInterceptFileChooserDialog", {
     enabled: true,
   });
   try {
-    // Listen before clicking: the chooser can open before the click command even resolves.
-    const chooser = awaitFileChooser(debuggerTarget, FILE_CHOOSER_TIMEOUT_MS);
-    await dispatchTrustedClick(debuggerTarget, point);
-    const opened = await chooser;
+    const opened = await openFileChooser(debuggerTarget, point, budget);
     const backendNodeId = Number(opened?.backendNodeId);
     if (!Number.isInteger(backendNodeId) || backendNodeId <= 0) {
       throw new Error(
@@ -318,13 +322,14 @@ async function uploadViaFileChooser(debuggerTarget, frames, elementId, files) {
     if (files.length > 1 && opened?.mode === "selectSingle") {
       throw new Error(`the control accepts one file but ${files.length} were given`);
     }
-    await chrome.debugger.sendCommand(debuggerTarget, "DOM.setFileInputFiles", {
+    budget.check();
+    await sendDebuggerCommand(debuggerTarget, "DOM.setFileInputFiles", {
       backendNodeId,
       files,
     });
   } finally {
     try {
-      await chrome.debugger.sendCommand(debuggerTarget, "Page.setInterceptFileChooserDialog", {
+      await sendDebuggerCommand(debuggerTarget, "Page.setInterceptFileChooserDialog", {
         enabled: false,
       });
     } catch {
@@ -342,7 +347,8 @@ async function uploadViaFileChooser(debuggerTarget, frames, elementId, files) {
  * `frames` is supplied by the caller so this module stays independent of the frame-tree
  * traversal and foreign-extension filtering that the interaction pipeline already owns.
  */
-export async function executeUpload(debuggerTarget, args, frames) {
+export async function executeUpload(debuggerTarget, args, frames, budget = new OperationBudget()) {
+  budget.check();
   if (!debuggerTarget) throw new Error("file upload requires an attached Chrome debugger");
   const files = Array.isArray(args?.paths) ? args.paths.map(String) : [];
   if (!files.length) throw new Error("file upload requires at least one path");
@@ -351,7 +357,7 @@ export async function executeUpload(debuggerTarget, args, frames) {
   if (!candidates.length && elementId) {
     // Nothing to find yet: this control builds its input on click, so drive it with the
     // chooser intercepted rather than reporting a page that simply has no upload.
-    await uploadViaFileChooser(debuggerTarget, frames, elementId, files);
+    await uploadViaFileChooser(debuggerTarget, frames, elementId, files, budget);
     return;
   }
   const target = selectCandidate(candidates, args || {});
@@ -369,7 +375,8 @@ export async function executeUpload(debuggerTarget, args, frames) {
   }
   // setFileInputFiles fires input and change itself, so the page's own upload handler runs
   // exactly once -- dispatching those events again here would upload every file twice.
-  await chrome.debugger.sendCommand(debuggerTarget, "DOM.setFileInputFiles", {
+  budget.check();
+  await sendDebuggerCommand(debuggerTarget, "DOM.setFileInputFiles", {
     objectId: target.objectId,
     files,
   });

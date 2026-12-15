@@ -67,18 +67,21 @@ async function probePageCondition(tabId, condition) {
 }
 
 /** Poll a condition within one budget, stopping on a match, a timeout, or a native dialog. */
-export async function observePageCondition(tabId, condition, timeoutMs, debuggerSession, once = false) {
-  return observePage(() => probePageCondition(tabId, condition), timeoutMs, debuggerSession, once);
+export async function observePageCondition(tabId, condition, timeoutMs, debuggerSession, once = false, signal) {
+  return observePage(() => probePageCondition(tabId, condition), timeoutMs, debuggerSession, once, signal);
 }
 
 /** Reuse the same time budget for internal adapters that observe fixed page state. */
-export async function observePage(probe, timeoutMs, debuggerSession, once = false) {
+export async function observePage(probe, timeoutMs, debuggerSession, once = false, signal) {
+  signal ??= debuggerSession?.controller?.signal;
+  signal?.throwIfAborted();
   if (debuggerSession?.dialog) return "interrupted";
   // A zero wait still allows one immediate Chrome round trip.
   const budget = timeoutMs > 0 ? timeoutMs : POLL_MS;
   const deadline = performance.now() + budget;
   let timer;
   let stopped = false;
+  let cancel;
 
   /** Re-probe after a bounded delay so visibility changes and new documents both count. */
   async function poll() {
@@ -98,12 +101,20 @@ export async function observePage(probe, timeoutMs, debuggerSession, once = fals
       poll(),
       new Promise((resolve) => { timer = setTimeout(() => resolve("timed_out"), budget); }),
     ];
+    if (signal) {
+      races.push(new Promise((_, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+      }));
+    }
     if (debuggerSession?.dialogOpened) {
       races.push(debuggerSession.dialogOpened.then(() => "interrupted"));
     }
     return await Promise.race(races);
   } finally {
     stopped = true;
+    if (cancel) signal.removeEventListener("abort", cancel);
     clearTimeout(timer);
   }
 }

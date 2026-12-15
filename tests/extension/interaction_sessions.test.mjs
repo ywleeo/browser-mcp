@@ -1,73 +1,63 @@
 /** Verify capacity, ownership and lifecycle in the Chrome worker's session registry. */
 
+import { createTaskScheduler } from "../../extension/core/task_scheduler.js";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
-
-const source = readFileSync(new URL("../../extension/background.js", import.meta.url), "utf8");
-
-const registrySource = [
-  source.slice(source.indexOf("const interactiveTabs"), source.indexOf("/** Load server-generated pairing")),
-  source.slice(source.indexOf("async function runInteractionTask"), source.indexOf("/** Keep same-session actions")),
-  source.slice(source.indexOf("async function cleanupBridgeSessionsForPort"), source.indexOf("/** Release only")),
-  source.slice(source.indexOf("function checkInteractionDeadline"), source.indexOf("/** Execute one visual action")),
-  source.slice(source.indexOf("async function closeManagedInteractionTab"), source.indexOf("/** Execute the requested action")),
-].join("\n");
+import { createTabManager } from "../../extension/core/tab_manager.js";
 
 const page = "https://example.com/";
 
 /** Run the real worker registry against a fake browser with persistent session storage. */
 function makeRegistry(browser = { tabs: new Map(), stored: {}, nextId: 0, windows: 0 }) {
-  const context = runInNewContext(
-    `${registrySource}
-    ({ interactionTab, interactionHydration, interactionQueues, interactionDebuggers,
-       closeManagedInteractionTab, cleanupBridgeSessionsForPort })`,
-    {
-      Date: { now: () => ++browser.nextId },
-      console: { info: () => {}, warn: console.warn },
-      forgetClickReceipts: async () => {},
-      closeInteractionDebugger: async () => {},
-      chrome: {
-        storage: { session: {
-          get: async () => browser.stored,
-          set: async (value) => { browser.stored = value; },
-        } },
-        tabs: {
-          get: async (id) => {
-            if (!browser.tabs.has(id)) throw new Error("tab closed");
-            return browser.tabs.get(id);
-          },
-          query: async () => [...browser.tabs.values()].filter((tab) => tab.active),
-          create: async ({ windowId }) => {
-            const tab = { id: ++browser.nextId, windowId, url: page };
-            browser.tabs.set(tab.id, tab);
-            return tab;
-          },
-          move: async (id, { windowId }) => {
-            const tab = { ...browser.tabs.get(id), windowId };
-            browser.tabs.set(id, tab);
-            return tab;
-          },
-          remove: async (id) => { browser.tabs.delete(id); },
+  const scheduler = createTaskScheduler();
+  const interactionDebuggers = new Map();
+  const manager = createTabManager({
+    scheduler, debuggers: { sessions: interactionDebuggers, close: async () => {} },
+    logBrowserTab: () => {}, onForget: async () => {},
+    browser: {
+      storage: { session: {
+        get: async () => browser.stored,
+        set: async (value) => { browser.stored = value; },
+      } },
+      tabs: {
+        get: async (id) => {
+          if (!browser.tabs.has(id)) throw new Error("tab closed");
+          return browser.tabs.get(id);
         },
-        windows: {
-          create: async () => {
-            const id = ++browser.windows;
-            const tab = { id: ++browser.nextId, windowId: id, url: page };
-            browser.tabs.set(tab.id, tab);
-            return { id, tabs: [tab] };
-          },
+        query: async () => [...browser.tabs.values()].filter((tab) => tab.active),
+        create: async ({ windowId }) => {
+          const tab = { id: ++browser.nextId, windowId, url: page };
+          browser.tabs.set(tab.id, tab);
+          return tab;
+        },
+        move: async (id, { windowId }) => {
+          const tab = { ...browser.tabs.get(id), windowId };
+          browser.tabs.set(id, tab);
+          return tab;
+        },
+        remove: async (id) => { browser.tabs.delete(id); },
+      },
+      windows: {
+        create: async () => {
+          const id = ++browser.windows;
+          const tab = { id: ++browser.nextId, windowId: id, url: page };
+          browser.tabs.set(tab.id, tab);
+          return { id, tabs: [tab] };
         },
       },
     },
-  );
-  return { ...context, browser };
+  });
+  return {
+    browser, scheduler, interactionDebuggers, interactionTab: manager.resolve,
+    forgetTab: manager.forget,
+    interactionHydration: manager.ready, closeManagedInteractionTab: manager.close,
+    cleanupBridgeSessionsForPort: manager.closePort,
+  };
 }
 
 /** Open or refresh one session as a snapshot would. */
-function snapshot(registry, name, { port = 7, url = page, keepOpen } = {}) {
-  return registry.interactionTab({ port }, name, "snapshot", url, keepOpen);
+async function snapshot(registry, name, { port = 7, url = page, keepOpen } = {}) {
+  return (await registry.interactionTab({ port }, name, "snapshot", url, keepOpen)).tab;
 }
 
 test("concurrent opens respect capacity and preserve pinned, busy and dialog sessions", async () => {
@@ -80,7 +70,8 @@ test("concurrent opens respect capacity and preserve pinned, busy and dialog ses
     snapshot(registry, "recent"),
   ]);
   assert.equal(registry.browser.windows, 1);
-  registry.interactionQueues.set("7:busy", Promise.resolve());
+  const gate = Promise.withResolvers();
+  const inFlight = registry.scheduler.session({ port: 7, socket: { readyState: 1 } }, "busy", () => gate.promise);
   registry.interactionDebuggers.set("7:dialog", { dialog: {} });
   const opened = await snapshot(registry, "new");
   assert.equal(opened.windowId, pinned.windowId);
@@ -89,6 +80,8 @@ test("concurrent opens respect capacity and preserve pinned, busy and dialog ses
   await assert.rejects(registry.interactionTab({ port: 7 }, "oldest", "scroll"), /not open/);
   const replacement = await snapshot(registry, "oldest");
   assert.notEqual(replacement.id, oldest.id);
+  gate.resolve();
+  await inFlight;
 });
 
 test("pin changes survive a worker restart and a full retained window stays intact", async () => {
@@ -97,7 +90,7 @@ test("pin changes survive a worker restart and a full retained window stays inta
   for (const name of names) await snapshot(registry, name, { keepOpen: true });
   const restarted = makeRegistry(registry.browser);
   await assert.rejects(snapshot(restarted, "f"), /kept open or busy; sessions in this connection: a, b, c, d, e/);
-  const a = await restarted.interactionTab({ port: 7 }, "a", "snapshot", undefined, false);
+  const { tab: a } = await restarted.interactionTab({ port: 7 }, "a", "snapshot", undefined, false);
   const f = await snapshot(restarted, "f");
   assert.equal(a.windowId, f.windowId);
   assert.equal(restarted.browser.tabs.has(a.id), false);
@@ -168,4 +161,46 @@ test("startup consolidates existing managed tabs without moving user tabs", asyn
   assert.equal(browser.tabs.get(23).windowId, 9);
   assert.equal(browser.tabs.get(24).windowId, 2);
   assert.equal(browser.stored.browserMcpInteractionState["8:default"].windowId, 1);
+});
+
+test("a moved managed tab cannot return as a borrowed session after worker restart", async () => {
+  const registry = makeRegistry();
+  const moved = await snapshot(registry, "form");
+  registry.browser.tabs.get(moved.id).windowId = 77;
+  const restarted = makeRegistry(registry.browser);
+  await restarted.interactionHydration;
+  await assert.rejects(restarted.interactionTab({ port: 7 }, "form", "scroll"), /not open/);
+  assert.equal(registry.browser.stored.browserMcpInteractionState["7:form"], undefined);
+  const fresh = await snapshot(restarted, "form");
+  assert.notEqual(fresh.id, moved.id);
+  assert.equal(registry.browser.tabs.get(moved.id).windowId, 77);
+});
+
+test("a delayed detach from the old window cannot drop a migrated session", async () => {
+  const registry = makeRegistry();
+  const tab = await snapshot(registry, "form", { keepOpen: true });
+  const oldWindow = tab.windowId;
+  await registry.forgetTab(tab.id, oldWindow + 1);
+  const { tab: live } = await registry.interactionTab({ port: 7 }, "form", "read");
+  assert.equal(live.id, tab.id);
+  registry.browser.tabs.get(tab.id).windowId = 77;
+  await registry.forgetTab(tab.id, oldWindow);
+  assert.equal(registry.browser.stored.browserMcpInteractionState["7:form"], undefined);
+  assert.equal(registry.browser.tabs.get(tab.id).windowId, 77);
+});
+
+test("a moved pinned tab frees capacity even before its detach event is delivered", async () => {
+  const registry = makeRegistry();
+  const names = ["a", "b", "c", "d", "e"];
+  const opened = await Promise.all(names.map((name) => snapshot(registry, name, { keepOpen: true })));
+  const moved = opened.at(-1);
+  const oldWindow = moved.windowId;
+  registry.browser.tabs.get(moved.id).windowId = 88;
+  const next = await snapshot(registry, "f", { keepOpen: true });
+  assert.equal(next.windowId, oldWindow);
+  assert.equal(registry.browser.stored.browserMcpInteractionState["7:e"], undefined);
+  await registry.forgetTab(moved.id, oldWindow);
+  assert.equal(registry.browser.tabs.size, 6);
+  await registry.cleanupBridgeSessionsForPort(7);
+  assert.deepEqual([...registry.browser.tabs.keys()], [moved.id]);
 });

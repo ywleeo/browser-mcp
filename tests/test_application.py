@@ -68,7 +68,10 @@ async def test_fetch_snapshot_pages_are_immutable_and_lossless(tmp_path: Path) -
     assert bridge.fetches == [request]
     assert first.final_url == payload.final_url
     assert first.load_timed_out is True
-    assert first.warnings
+    assert first.warnings == (
+        "Page loading timed out. This snapshot contains the content rendered so far.",
+    )
+    assert second.warnings == first.warnings
     assert first.content + second.content == (
         "# Dashboard\nURL: https://example.com/final\n\n甲乙丙丁戊己庚辛"
     )

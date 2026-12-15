@@ -3,18 +3,19 @@
 // Read adapters use short-lived inactive tabs. Visual tools reuse one isolated background window,
 // capture its active tab without focusing the window, and guard every navigation.
 
+import { boundedChrome, createRequestBudgets } from "./core/operation_budget.js";
 import { BUNDLE_BUILD_ID } from "./build-info.js";
-import {
-  closeBackgroundTab,
-  closeBackgroundTabsForPort,
-  forgetBackgroundTab,
-  openBackgroundTab,
-} from "./background_tabs.js";
+import { createTabManager } from "./core/tab_manager.js";
+import { createTaskScheduler } from "./core/task_scheduler.js";
 import { collectComments, recordCommentResponse } from "./comment_collector.js";
+import {
+  acquireDebugger, createInteractionDebuggers, releaseDebugger,
+  resetInteractionDialogSignal, sendDebuggerCommand,
+} from "./core/debugger_lifecycle.js";
 import { douyinComments } from "./douyin_comments.js";
 import { xhsComments } from "./xhs_comments.js";
 import { executeUpload } from "./interaction_upload.js";
-import { createXhsSearch, openXhsSearchWindow } from "./xhs_search.js";
+import { createXhsSearch } from "./xhs_search.js";
 import { readXhsNote, xhsNoteId, xhsNoteUrl } from "./xhs_note.js";
 import {
   clickReceipt,
@@ -46,7 +47,7 @@ const ORPHAN_ALARM_PREFIX = "browser-mcp-orphan-";
 const ORPHAN_GRACE_MINUTES = 5;
 // Public-DNS verification can use two proxy-safe DoH fallbacks before approval.
 const URL_CHECK_TIMEOUT_MS = 20000;
-const PAGE_LOAD_TIMEOUT_MS = 30000;
+const PAGE_LOAD_TIMEOUT_MS = 14_000;
 const HTML_LARGE_LIMIT = 4_000_000;
 const HTML_SMALL_LIMIT = 256_000;
 const TEXT_LIMIT = 4_000_000;
@@ -61,16 +62,7 @@ const pendingUrlChecks = new Map();
 const pendingXhsSearches = new Map();
 const pendingXhsUserNotes = new Map();
 const pendingDouyinReads = new Map();
-const interactiveTabs = new Map();
-const interactionWindows = new Map();
-const interactionQueues = new Map();
-const interactionRegistryQueue = new Map();
-const interactionInputQueue = new Map();
-const interactionSessionUsage = new Map();
-const MAX_INTERACTION_TABS = 5;
 const INTERACTION_INPUT_TIMEOUT_MS = 20_000;
-let lastInteractionUse = 0;
-const interactionDebuggers = new Map();
 const lastInteractionScreenshots = new Map();
 const observedDocumentCommits = new Map();
 
@@ -80,100 +72,30 @@ async function interactionDocumentTrace(tabId) {
   return { tabId, documentId: frame?.documentId ?? null, commits: observedDocumentCommits.get(tabId) };
 }
 
-// The MV3 service worker can be evicted (idle timeout, crash, chrome.runtime.reload() on
-// bundle upgrade) at any moment, wiping interactiveTabs/interactionWindows. The window Chrome
-// already opened survives that eviction, but nothing remembers it anymore, so the next
-// interactionTab() call used to create a second window instead of reusing the first — leaking
-// one orphaned window per eviction. chrome.storage.session survives worker restarts (it only
-// clears when the browser itself closes), so mirror both maps there and replay them on wake.
-const INTERACTION_STATE_KEY = "browserMcpInteractionState";
+/** Reuse the worker's URL policy and invalidate coordinates when a native dialog closes. */
+const debuggerManager = createInteractionDebuggers(
+  requestUrlApproval, (session) => lastInteractionScreenshots.delete(session),
+);
+const {
+  sessions: interactionDebuggers, open: interactionDebuggerSession, close: closeInteractionDebugger,
+} = debuggerManager;
 
-/** Mirror the in-memory tab/window maps to session storage so a worker restart can recover them. */
-async function persistInteractionState() {
-  const state = {};
-  for (const [session, tabId] of interactiveTabs.entries()) {
-    state[session] = {
-      tabId,
-      windowId: interactionWindows.get(session) ?? null,
-      ...interactionSessionUsage.get(session),
-    };
-  }
-  try {
-    await chrome.storage.session.set({ [INTERACTION_STATE_KEY]: state });
-  } catch (error) {
-    console.warn("[browser-mcp-extension] failed to persist interaction state", error);
-  }
-}
-
-/** Record one session's managed tab/window in memory and in session storage together. */
-async function setInteractionSession(session, tabId, windowId, keepOpen) {
-  interactiveTabs.set(session, tabId);
-  if (windowId != null) interactionWindows.set(session, windowId);
-  else interactionWindows.delete(session);
-  lastInteractionUse = Math.max(Date.now(), lastInteractionUse + 1);
-  interactionSessionUsage.set(session, {
-    lastUsed: lastInteractionUse,
-    keepOpen: keepOpen ?? interactionSessionUsage.get(session)?.keepOpen ?? session.endsWith(":default"),
-  });
-  await persistInteractionState();
-}
-
-/** Forget one session's managed tab/window in memory and in session storage together. */
-async function deleteInteractionSession(session) {
-  if (!interactiveTabs.has(session) && !interactionWindows.has(session)) return;
-  interactiveTabs.delete(session);
-  interactionWindows.delete(session);
-  interactionSessionUsage.delete(session);
-  await persistInteractionState();
-}
-
-/** Recover tab/window bindings that survived a service-worker restart, dropping any Chrome already closed. */
-async function hydrateInteractionState() {
-  try {
-    const stored = (await chrome.storage.session.get(INTERACTION_STATE_KEY))[INTERACTION_STATE_KEY];
-    if (!stored) return;
-    let sharedWindowId = null;
-    let consolidated = false;
-    for (const [session, entry] of Object.entries(stored)) {
-      const tabId = entry?.tabId;
-      if (tabId == null) continue;
-      try {
-        const tab = await chrome.tabs.get(tabId);
-        interactiveTabs.set(session, tabId);
-        if (entry.windowId === tab.windowId) {
-          sharedWindowId ??= tab.windowId;
-          let windowId = tab.windowId;
-          if (windowId !== sharedWindowId) {
-            // Older builds used a separate window for each bridge. Move only known owned tabs.
-            try {
-              const moved = await chrome.tabs.move(tabId, { windowId: sharedWindowId, index: -1 });
-              if (moved?.windowId === sharedWindowId) {
-                windowId = moved.windowId;
-                consolidated = true;
-              }
-            } catch (error) {
-              console.warn("[browser-mcp-extension] could not move managed tab", tabId, error);
-            }
-          }
-          interactionWindows.set(session, windowId);
-        }
-        lastInteractionUse = Math.max(lastInteractionUse, entry.lastUsed ?? 0);
-        interactionSessionUsage.set(session, {
-          lastUsed: entry.lastUsed ?? 0,
-          keepOpen: entry.keepOpen ?? session.endsWith(":default"),
-        });
-      } catch {
-        // The tab Chrome remembered is already gone; nothing to recover or close.
-      }
-    }
-    if (consolidated) await persistInteractionState();
-  } catch (error) {
-    console.warn("[browser-mcp-extension] interaction state hydration failed", error);
-  }
-}
-
-/** Resolved once recovered tab/window bindings are back in memory; awaited before first use. */
-const interactionHydration = hydrateInteractionState();
+const scheduler = createTaskScheduler();
+const { session: scheduleBrowserSessionTask } = scheduler;
+const tabs = createTabManager({
+  scheduler, debuggers: debuggerManager, logBrowserTab,
+  /** Discard only caches belonging to the removed binding. */
+  async onForget(session, tabId) {
+    lastInteractionScreenshots.delete(session);
+    observedDocumentCommits.delete(tabId);
+    await forgetClickReceipts(tabId).catch(() => {});
+  },
+});
+const { resolve: interactionTab, closePort: cleanupBridgeSessionsForPort } = tabs;
+const { temporaryTabs } = tabs;
+const {
+  open: openBackgroundTab, close: closeBackgroundTab, closePort: closeBackgroundTabsForPort,
+} = temporaryTabs;
 
 /** Load server-generated pairing data embedded in the unpacked directory. */
 async function loadPairingConfig() {
@@ -219,9 +141,10 @@ function stateFor(port) {
 
 /** Send JSON only while the socket remains open. */
 function sendJson(state, value) {
-  if (state.socket?.readyState !== WebSocket.OPEN) return;
+  if (state.budget?.signal?.aborted || state.socket?.readyState !== WebSocket.OPEN) return;
   try {
     state.socket.send(JSON.stringify(value));
+    if (value.type.endsWith(".result")) state.replied = true;
   } catch (error) {
     console.warn("[browser-mcp-extension] websocket send failed", error);
   }
@@ -229,51 +152,35 @@ function sendJson(state, value) {
 
 /** Ask the Python URL policy to approve one page URL or redirect. */
 function requestUrlApproval(state, url, timeoutMs = URL_CHECK_TIMEOUT_MS) {
+  timeoutMs = state.budget.remaining(Math.min(timeoutMs, URL_CHECK_TIMEOUT_MS));
+  if (!timeoutMs) return Promise.resolve({ allowed: false, error: "URL check expired" });
   return new Promise((resolve) => {
     const id = crypto.randomUUID();
-    const timer = setTimeout(() => {
+    const { signal } = state.budget;
+    /** Stop the policy timer and remove this request's socket listener on every path. */
+    function finish(result) {
       pendingUrlChecks.delete(id);
-      resolve({ allowed: false, error: "URL policy check timed out" });
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      resolve(result);
+    }
+    const cancel = () => finish({ allowed: false, error: "URL policy check canceled" });
+    const timer = setTimeout(() => {
+      finish({ allowed: false, error: "URL policy check timed out" });
     }, timeoutMs);
-    pendingUrlChecks.set(id, { state, timer, resolve });
+    signal.addEventListener("abort", cancel, { once: true });
+    pendingUrlChecks.set(id, { socket: state.socket, finish });
     sendJson(state, { type: "browser.url_check", id, url });
   });
 }
 
-/** Resolve a URL-policy callback sent by the authenticated Python bridge. */
+/** Resolve a URL-policy callback only on the authenticated socket that requested it. */
 function resolveUrlApproval(state, message) {
   const pending = pendingUrlChecks.get(message.id);
-  if (!pending || pending.state !== state) return;
-  clearTimeout(pending.timer);
-  pendingUrlChecks.delete(message.id);
-  pending.resolve({
+  if (!pending || pending.socket !== state.socket) return;
+  pending.finish({
     allowed: message.allowed === true,
     error: typeof message.error === "string" ? message.error : null,
-  });
-}
-
-/** Fail URL checks tied to a socket that can no longer answer them. */
-function failUrlChecksForState(state) {
-  for (const [id, pending] of pendingUrlChecks.entries()) {
-    if (pending.state !== state) continue;
-    clearTimeout(pending.timer);
-    pendingUrlChecks.delete(id);
-    pending.resolve({ allowed: false, error: "Browser MCP bridge disconnected" });
-  }
-}
-
-/** Reclaim a stopped bridge's tabs without closing any other tabs in their window. */
-async function cleanupBridgeSessionsForPort(port) {
-  await runInteractionTask(interactionRegistryQueue, "registry", async () => {
-    await interactionHydration;
-    for (const session of interactiveTabs.keys()) {
-      if (!session.startsWith(`${port}:`)) continue;
-      try {
-        await closeManagedInteractionTab(session, { reason: "bridge_cleanup" });
-      } catch (error) {
-        console.warn("[browser-mcp-extension] failed to reclaim session", session, error);
-      }
-    }
   });
 }
 
@@ -287,19 +194,15 @@ async function cleanupBridgeSessionsForPort(port) {
  * picked up when the same port serves again.
  */
 async function releaseBridgeDebuggersForPort(port) {
-  const prefix = `${port}:`;
-  const sessions = new Set([
-    ...[...interactionDebuggers.keys()].filter((session) => session.startsWith(prefix)),
-    ...[...interactionQueues.keys()].filter((session) => session.startsWith(prefix)),
-  ]);
-  for (const session of sessions) {
-    await closeInteractionDebugger(session);
-  }
+  await debuggerManager.releasePort(port);
 }
 
 /** Give a dropped connection a grace period to come back before its tabs are reclaimed. */
-function scheduleOrphanCleanup(port) {
-  chrome.alarms.create(`${ORPHAN_ALARM_PREFIX}${port}`, {
+async function scheduleOrphanCleanup(port) {
+  const name = `${ORPHAN_ALARM_PREFIX}${port}`;
+  // Failed reconnects must not push the original deadline forward indefinitely.
+  if (await chrome.alarms.get(name) || sockets.get(port)?.socket?.readyState === WebSocket.OPEN) return;
+  chrome.alarms.create(name, {
     delayInMinutes: ORPHAN_GRACE_MINUTES,
   });
 }
@@ -311,9 +214,13 @@ function cancelOrphanCleanup(port) {
 
 /** Reclaim managed tabs of a port that never came back within its grace period. */
 async function reclaimOrphanedPort(port) {
-  await cleanupBridgeSessionsForPort(port);
-  await closeCommentSessionsForPort(port);
-  await closeBackgroundTabsForPort(port);
+  const disconnected = () => sockets.get(port)?.socket?.readyState !== WebSocket.OPEN;
+  if (!disconnected()) return;
+  await cleanupBridgeSessionsForPort(port, disconnected);
+  if (!disconnected()) return;
+  await closeCommentSessionsForPort(port, disconnected);
+  if (!disconnected()) return;
+  await closeBackgroundTabsForPort(port, disconnected);
 }
 
 /** Schedule one bounded exponential-backoff reconnect. */
@@ -324,6 +231,46 @@ function scheduleReconnect(port, config, state) {
     connectPort(port, config);
   }, state.delay);
   state.delay = Math.min(state.delay * 2, RECONNECT_MAX_MS);
+}
+
+/** Bind replies and policy checks to the originating socket, including after a reconnect. */
+async function dispatchRequest(socket, port, message, budget) {
+  const state = { socket, port, budget };
+  try {
+    state.budget.check();
+    if (message.type === "browser.fetch") {
+      if (message.args?.session != null) {
+        await scheduleBrowserSessionTask(state, message.args.session, (queuedAt) =>
+          dispatchBrowserFetch(state, message, queuedAt));
+      } else {
+        await dispatchBrowserFetch(state, message);
+      }
+    } else if (message.type === "browser.interact") {
+      await scheduleBrowserSessionTask(state, message.tab_id, (queuedAt) =>
+        dispatchBrowserInteraction(state, message, queuedAt));
+    } else if (message.type === "browser.tabs") {
+      await dispatchBrowserTabs(state, message);
+    } else if (message.type === "zhihu.fetch") {
+      await dispatchZhihuFetch(state, message);
+    } else if (message.type === "bilibili.fetch") {
+      await dispatchBilibiliFetch(state, message);
+    } else if (message.type === "xhs.fetch") {
+      await dispatchXhsFetch(state, message);
+    } else if (message.type === "xhs.mutate") {
+      await dispatchXhsMutation(state, message);
+    } else if (message.type === "douyin.fetch") {
+      await dispatchDouyinFetch(state, message);
+    } else if (message.type === "douyin.mutate") {
+      await dispatchDouyinMutation(state, message);
+    }
+  } catch (error) {
+    // Queue expiry can precede the adapter's own error handling.
+    if (!budget.signal.aborted && !state.replied) {
+      sendJson(state, {
+        type: `${message.type}.result`, id: message.id, ok: false, error: String(error.message || error),
+      });
+    }
+  }
 }
 
 /** Connect and authenticate to one Browser MCP process. */
@@ -339,6 +286,7 @@ function connectPort(port, config) {
 
   const socket = new WebSocket(`ws://127.0.0.1:${port}${config.path}`);
   state.socket = socket;
+  const requests = createRequestBudgets();
 
   socket.onopen = () => {
     state.delay = RECONNECT_MIN_MS;
@@ -355,6 +303,7 @@ function connectPort(port, config) {
   };
 
   socket.onmessage = (event) => {
+    if (state.socket !== socket) return;
     let message;
     try {
       message = JSON.parse(event.data);
@@ -365,61 +314,30 @@ function connectPort(port, config) {
       sendJson(state, { type: "pong", id: message.id || null });
     } else if (message.type === "browser.url_check.result") {
       resolveUrlApproval(state, message);
-    } else if (message.type === "browser.fetch") {
-      if (message.args?.session != null) {
-        void scheduleBrowserSessionTask(state, message.args.session, (queuedAt) =>
-          dispatchBrowserFetch(state, message, queuedAt));
-      } else {
-        void dispatchBrowserFetch(state, message);
-      }
-    } else if (message.type === "browser.interact") {
-      void scheduleBrowserSessionTask(state, message.tab_id, (queuedAt) =>
-        dispatchBrowserInteraction(state, message, queuedAt));
-    } else if (message.type === "browser.tabs") {
-      void dispatchBrowserTabs(state, message);
-    } else if (message.type === "zhihu.fetch") {
-      void dispatchZhihuFetch(state, message);
-    } else if (message.type === "bilibili.fetch") {
-      void dispatchBilibiliFetch(state, message);
-    } else if (message.type === "xhs.fetch") {
-      void dispatchXhsFetch(state, message);
-    } else if (message.type === "xhs.mutate") {
-      void dispatchXhsMutation(state, message);
-    } else if (message.type === "douyin.fetch") {
-      void dispatchDouyinFetch(state, message);
-    } else if (message.type === "douyin.mutate") {
-      void dispatchDouyinMutation(state, message);
+    } else if (message.type === "browser.cancel") {
+      requests.cancel(message.id);
     } else if (message.type === "bridge.shutdown") {
+      requests.close();
       cancelOrphanCleanup(port);
       void cleanupBridgeSessionsForPort(port);
       void closeCommentSessionsForPort(port);
       void closeBackgroundTabsForPort(port);
     } else if (message.type === "reload") {
       void reloadIfBundleChanged();
+    } else {
+      void requests.run(message, (budget) => dispatchRequest(socket, port, message, budget));
     }
   };
 
   socket.onclose = () => {
+    requests.close();
     if (state.socket !== socket) return;
     state.socket = null;
-    failUrlChecksForState(state);
     void releaseBridgeDebuggersForPort(port);
-    scheduleOrphanCleanup(port);
+    void scheduleOrphanCleanup(port);
     scheduleReconnect(port, config, state);
   };
   socket.onerror = () => {};
-}
-
-/** Run work in order for a key and release the queue after success or failure. */
-async function runInteractionTask(queues, key, task) {
-  const previous = queues.get(key) || Promise.resolve();
-  const current = previous.catch(() => {}).then(task);
-  queues.set(key, current);
-  try {
-    return await current;
-  } finally {
-    if (queues.get(key) === current) queues.delete(key);
-  }
 }
 
 /** Log operation timings with the bridge request ID and tab ID, without page data. */
@@ -462,43 +380,53 @@ function logBrowserTab(event, fields) {
   console.info("[browser-mcp-extension] browser tab", { event, ...fields });
 }
 
-/** Keep same-session actions and reads ordered so they cannot race over a tab or debugger. */
-function scheduleBrowserSessionTask(state, name, task) {
-  const session = `${state.port}:${String(name || "default")}`;
-  const socket = state.socket;
-  const queuedAt = performance.now();
-  return runInteractionTask(interactionQueues, session, async () => {
-    if (state.socket !== socket || socket?.readyState !== WebSocket.OPEN) return;
-    await task(queuedAt);
-  });
-}
-
 /** Wait for one tab to reach complete while bounding tracker-heavy pages. */
 async function waitForTabComplete(tabId, timeoutMs = PAGE_LOAD_TIMEOUT_MS, signal = null) {
-  const tab = await chrome.tabs.get(tabId);
-  if (tab.status === "complete" || signal?.aborted) return;
+  if (signal?.aborted) return;
   await new Promise((resolve, reject) => {
-    const cleanup = () => {
+    let timer;
+    let done = false;
+    /** Close the observation exactly once, including a late tabs.get result. */
+    function finish(error) {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(listener);
       signal?.removeEventListener("abort", onAbort);
-    };
-    const onAbort = () => {
-      cleanup();
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error(`tab load timeout after ${timeoutMs}ms`));
-    }, timeoutMs);
-    const listener = (updatedTabId, changeInfo) => {
-      if (updatedTabId !== tabId || changeInfo.status !== "complete") return;
-      cleanup();
-      resolve();
-    };
+      if (error) reject(error);
+      else resolve();
+    }
+    const onAbort = () => finish();
+    /** Register before querying so a completion during the initial lookup cannot be lost. */
+    function listener(updatedTabId, changeInfo) {
+      if (updatedTabId === tabId && changeInfo.status === "complete") finish();
+    }
     chrome.tabs.onUpdated.addListener(listener);
     signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish(new Error(`tab load timeout after ${timeoutMs}ms`)), timeoutMs);
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === "complete") finish();
+    }, finish);
   });
+}
+
+/** Apply the shared deadline to adapter load waits and stop before subsequent work on disconnect. */
+async function waitForSiteTab(tabId, budget) {
+  budget.check();
+  try {
+    await waitForTabComplete(tabId, budget.remaining(PAGE_LOAD_TIMEOUT_MS, 1000), budget.signal);
+  } catch (error) {
+    if (!String(error.message).includes("tab load timeout")) throw error;
+    // A slow image may outlive an otherwise usable document. Never continue on the page before a redirect.
+    const tab = await budget.run("site tab lookup", () => chrome.tabs.get(tabId), 2000);
+    if (tab.pendingUrl || !/^https?:\/\//i.test(tab.url)) throw error;
+    const [frame] = await budget.run("site document readiness", () => chrome.scripting.executeScript({
+      target: { tabId }, args: [tab.url],
+      func: (url) => location.href === url && document.readyState !== "loading",
+    }), 1000);
+    if (!frame?.result) throw error;
+  }
+  budget.check();
 }
 
 /** Clip a browser string and record explicit loss instead of overflowing the bridge. */
@@ -539,6 +467,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
   }
 
   const trace = startBrowserOperation(state, message, "read", sessionName ?? null, queuedAt);
+  const { budget } = state;
   const capturesXhr = extract === "xhr";
   const structured = extract === "structured";
   const requests = new Map();
@@ -549,11 +478,11 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
   let debuggerTarget = null;
   let debuggerListener = null;
   try {
+    state.budget.check();
     const condition = message.args?.wait_for == null ? null : validatePageCondition(message.args.wait_for);
     if (readsSession) {
       trace.step("resolve_tab");
-      checkInteractionDeadline(message);
-      const tab = await interactionTab(state, sessionName, "read", null, null, message);
+      const { tab } = await interactionTab(state, sessionName, "read", null, null, message);
       tabId = tab.id;
       if (interactionDebuggers.get(`${state.port}:${sessionName}`)?.dialog) {
         throw new Error("Chrome-native dialog blocks session reads; use browser_dialog first");
@@ -565,7 +494,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
 
       // XHR capture opens a blank tab so Network events can be enabled before navigation.
       trace.step(capturesXhr ? "create_tab" : "create_tab_and_navigate");
-      const tab = await openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state.port);
+      const tab = await openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state);
       tabId = tab.id;
       if (tabId != null) {
         logBrowserTab("created", { kind: "read", port: state.port, tabId });
@@ -576,9 +505,10 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
 
     if (capturesXhr) {
       trace.step("attach_debugger");
-      debuggerTarget = { tabId };
-      await chrome.debugger.attach(debuggerTarget, "1.3");
-      await chrome.debugger.sendCommand(debuggerTarget, "Network.enable", {});
+      const target = { tabId };
+      await acquireDebugger(target, { timeout: state.budget.remaining() });
+      debuggerTarget = target;
+      await budget.run("enable XHR capture", () => sendDebuggerCommand(debuggerTarget, "Network.enable", {}));
       debuggerListener = (source, method, params) => {
         if (!source || source.tabId !== tabId) return;
         if (method === "Network.requestWillBeSent") {
@@ -602,37 +532,36 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
 
     trace.step("wait");
     // A queued read only uses the time left in its original bridge request.
-    const deadline = Number.isFinite(message.deadline_ms) ? message.deadline_ms : Infinity;
     const conditionDeadline = condition ? Date.now() + waitMs : Infinity;
     let loadTimedOut = false;
     let conditionTimedOut = false;
     if (condition) {
       const observed = await observePageCondition(
-        tabId, condition, Math.min(waitMs, deadline - Date.now()), null,
+        tabId, condition, budget.remaining(waitMs, 1000), null, false, budget.signal,
       );
       conditionTimedOut = observed !== "matched";
     } else {
       try {
-        checkInteractionDeadline(message);
-        await waitForTabComplete(tabId, Math.min(PAGE_LOAD_TIMEOUT_MS, deadline - Date.now()));
+        state.budget.check();
+        await waitForTabComplete(tabId, budget.remaining(PAGE_LOAD_TIMEOUT_MS, 1000), budget.signal);
       } catch (error) {
         if (!String(error?.message || error).includes("tab load timeout")) throw error;
         loadTimedOut = true;
       }
     }
-    const delay = condition || structured ? 0 : Math.min(waitMs, deadline - Date.now());
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    checkInteractionDeadline(message);
+    const delay = condition || structured ? 0 : budget.remaining(waitMs, 1000);
+    if (delay > 0) await budget.delay(delay);
+    state.budget.check();
 
     if (readsSession || structured) {
       trace.step("url_policy");
-      const { url: currentUrl } = await chrome.tabs.get(tabId);
+      const { url: currentUrl } = await budget.run("read tab lookup", () => chrome.tabs.get(tabId), 2000);
       const approval = await requestUrlApproval(
-        state, String(currentUrl || ""), Math.min(URL_CHECK_TIMEOUT_MS, deadline - Date.now()),
+        state, String(currentUrl || ""), budget.remaining(URL_CHECK_TIMEOUT_MS),
       );
       if (!approval.allowed) throw new Error(approval.error || "current page blocked by URL policy");
       approvedPageUrl = currentUrl;
-      checkInteractionDeadline(message);
+      state.budget.check();
     }
 
     trace.step("extract");
@@ -640,7 +569,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
     if (noteId) {
       const siteData = await readXhsNote(
         tabId, noteId, approvedPageUrl,
-        Math.max(0, Math.min(waitMs, Math.min(deadline, conditionDeadline) - Date.now())),
+        budget.remaining(Math.max(0, Math.min(waitMs, conditionDeadline - Date.now()))),
       );
       const warnings = conditionTimedOut ? ["Page condition timed out before extraction."] : [];
       outcome = conditionTimedOut ? "partial" : "ok";
@@ -656,13 +585,13 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
       const observed = await observePageCondition(tabId, {
         kind: "selector_visible",
         value: readySelector,
-      }, Math.max(0, Math.min(waitMs, deadline - Date.now())), null);
+      }, budget.remaining(waitMs, 1000), null, false, budget.signal);
       conditionTimedOut = observed !== "matched";
     }
     const htmlLimit = extract === "readability" || extract === "raw" || structured
       ? HTML_LARGE_LIMIT
       : HTML_SMALL_LIMIT;
-    const [{ result } = {}] = await chrome.scripting.executeScript({
+    const [{ result } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       args: [extract, htmlLimit, TEXT_LIMIT, approvedPageUrl],
@@ -691,7 +620,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
         }
         return output;
       },
-    });
+    }));
     if (result?.error) throw new Error(result.error);
     if (!result || typeof result.html !== "string" || typeof result.final_url !== "string") {
       throw new Error("Chrome script returned no rendered document");
@@ -700,7 +629,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
     if (conditionTimedOut) result.warnings.push("Page condition timed out before extraction.");
     if (extract === "xhr") {
       trace.step("collect_xhr");
-      const capture = await collectXhrBodies(debuggerTarget, requests, responses);
+      const capture = await collectXhrBodies(debuggerTarget, requests, responses, budget);
       result.xhr = capture.entries;
       result.warnings.push(...capture.warnings);
     }
@@ -714,11 +643,7 @@ async function dispatchBrowserFetch(state, message, queuedAt = performance.now()
   } finally {
     trace.step("cleanup");
     if (debuggerListener) chrome.debugger.onEvent.removeListener(debuggerListener);
-    if (debuggerTarget) {
-      try {
-        await chrome.debugger.detach(debuggerTarget);
-      } catch {}
-    }
+    if (debuggerTarget) await releaseDebugger(debuggerTarget);
     if (!readsSession && await closeBackgroundTab(tabId)) {
       logBrowserTab("closed", { kind: "read", port: state.port, tabId, reason: "read_finished" });
     }
@@ -747,11 +672,15 @@ function structuredPostSelector(url) {
 }
 
 /** Collect bounded textual XHR/Fetch bodies after the page has settled. */
-async function collectXhrBodies(debuggerTarget, requests, responses) {
+async function collectXhrBodies(debuggerTarget, requests, responses, budget) {
   const entries = [];
   const warnings = [];
   let totalCharacters = 0;
   for (const [requestId, metadata] of responses) {
+    if (!budget.remaining(Infinity, 1000)) {
+      warnings.push("XHR capture stopped at the request deadline.");
+      break;
+    }
     if (metadata.type !== "XHR" && metadata.type !== "Fetch") continue;
     const request = requests.get(requestId) || {};
     const entry = {
@@ -763,11 +692,9 @@ async function collectXhrBodies(debuggerTarget, requests, responses) {
       body: null,
     };
     try {
-      const response = await chrome.debugger.sendCommand(
-        debuggerTarget,
-        "Network.getResponseBody",
-        { requestId },
-      );
+      const response = await budget.run("XHR response body", () =>
+        sendDebuggerCommand(debuggerTarget, "Network.getResponseBody", { requestId }),
+      budget.remaining(Infinity, 1000));
       if (!response?.base64Encoded) {
         const remaining = Math.max(0, XHR_TOTAL_LIMIT - totalCharacters);
         const limit = Math.min(XHR_BODY_LIMIT, remaining);
@@ -834,16 +761,16 @@ async function runBilibiliSearch(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: apiTarget.toString() }, state.port);
+    const tab = await openBackgroundTab({ url: apiTarget.toString() }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Bilibili search tab");
-    await waitForTabComplete(tabId);
-    let result = await readBilibiliSearchApiTab(tabId);
+    await waitForSiteTab(tabId, state.budget);
+    let result = await state.budget.run("Bilibili API", () => readBilibiliSearchApiTab(tabId));
     if (!result?.data || result.data.code !== 0) {
       await chrome.tabs.update(tabId, { url: pageTarget.toString() });
-      await waitForTabComplete(tabId);
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      result = await readBilibiliSearchPageTab(tabId, page);
+      await waitForSiteTab(tabId, state.budget);
+      await state.budget.delay(1200);
+      result = await state.budget.run("Bilibili results", () => readBilibiliSearchPageTab(tabId, page));
     }
     if (!result?.data) throw new Error(result?.error || "Bilibili search returned no data");
     reply({ ok: true, data: result.data });
@@ -962,12 +889,12 @@ async function runBilibiliVideo(state, args, includePlayinfo, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: target.toString() }, state.port);
+    const tab = await openBackgroundTab({ url: target.toString() }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Bilibili video tab");
-    await waitForTabComplete(tabId);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    const [{ result } = {}] = await chrome.scripting.executeScript({
+    await waitForSiteTab(tabId, state.budget);
+    await state.budget.delay(800);
+    const [{ result } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       args: [videoId, includePlayinfo],
@@ -1004,7 +931,7 @@ async function runBilibiliVideo(state, args, includePlayinfo, reply) {
           return { error: String(error?.message || error) };
         }
       },
-    });
+    }));
     if (!result || result.error || !result.data) {
       throw new Error(result?.error || "Bilibili video returned no data");
     }
@@ -1050,13 +977,6 @@ const INTERACTION_ACTIONS = [
   "snapshot", "click", "dialog", "scroll", "type", "press", "select", "upload", "close_session",
 ];
 
-/** Reject an expired request before it can change a page or the active tab. */
-function checkInteractionDeadline(message) {
-  if (Number.isFinite(message.deadline_ms) && Date.now() >= message.deadline_ms) {
-    throw new Error("browser interaction expired while waiting; take a fresh snapshot");
-  }
-}
-
 /** Execute one visual action and always return the resulting screenshot and element map. */
 async function dispatchBrowserInteraction(state, message, queuedAt = performance.now()) {
   const action = String(message.action || "");
@@ -1076,6 +996,8 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
   let outcome = "error";
   let debuggerSession = null;
   let stage = "resolve tab";
+  let navigated = false;
+  let openedBlank = false;
   let condition = null;
   let receipt = null;
   const actionStatus = {
@@ -1104,7 +1026,7 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
   /** Report a native dialog without losing any input receipt from this request. */
   const replyOpenDialog = async (tabId, screenshotState, dialog) => {
     const visual = interactionDialogVisualState(
-      await chrome.tabs.get(tabId),
+      await state.budget.run("dialog tab lookup", () => chrome.tabs.get(tabId), 2000),
       screenshotState,
       dialog,
     );
@@ -1120,23 +1042,21 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
   };
   try {
     trace.step("resolve_tab");
-    checkInteractionDeadline(message);
+    state.budget.check();
     if (args.wait_for != null) {
       condition = validatePageCondition(args.wait_for);
       actionStatus.condition = "not_checked";
     }
     if (action === "close_session") {
-      const closed = await runInteractionTask(interactionRegistryQueue, "registry", async () => {
-        await interactionHydration;
-        checkInteractionDeadline(message);
-        tabId = interactiveTabs.get(session) ?? null;
-        return closeManagedInteractionTab(session, { requireOwned: true, reason: "explicit_close" });
-      });
+      tabId = tabs.tabId(session) ?? null;
+      const closed = await tabs.close(session, {
+        requireOwned: true, reason: "explicit_close",
+      }, state.budget);
       outcome = "ok";
       reply({ ok: true, data: { session: String(message.tab_id || "default"), closed } });
       return;
     }
-    const tab = await interactionTab(state, message.tab_id, action, args.url, args.keep_open, message);
+    const { tab } = await interactionTab(state, message.tab_id, action, args.url, args.keep_open, message);
     tabId = tab.id;
     if (tabId == null) throw new Error("interactive Chrome tab has no id");
     if (action === "snapshot" && args.trace_document === true && !observedDocumentCommits.has(tabId)) {
@@ -1161,11 +1081,14 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     }
     trace.step("prepare_page");
     const currentUrl = String(tab.url || "");
+    openedBlank = action === "snapshot" && !!args.url && (!currentUrl || currentUrl === "about:blank");
     if (
       currentUrl
       && currentUrl !== "about:blank"
     ) {
-      const currentApproval = await requestUrlApproval(state, currentUrl);
+      const currentApproval = await requestUrlApproval(
+        state, currentUrl, state.budget.remaining(URL_CHECK_TIMEOUT_MS),
+      );
       if (!currentApproval.allowed) {
         throw new Error(`current page blocked: ${currentApproval.error || "URL policy"}`);
       }
@@ -1174,7 +1097,7 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     // Coordinate clicks are deliberately frame-agnostic: the screenshot point is the
     // authority, so clicking must not inspect or mutate iframe DOM. Other semantic actions
     // still remove only inaccessible extension-owned frames before their targeted scripts.
-    if (action !== "click" && action !== "dialog") await removeForeignExtensionFrames(tabId);
+    if (action !== "click" && action !== "dialog") await removeForeignExtensionFrames(tabId, state.budget);
 
     const screenshotState = lastInteractionScreenshots.get(session) || null;
     let refreshReason = null;
@@ -1195,7 +1118,9 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
       ? null
       : await interactionNavigationTarget(tabId, action, args, clickPoint);
     if (navigationTarget) {
-      const approval = await requestUrlApproval(state, navigationTarget);
+      const approval = await requestUrlApproval(
+        state, navigationTarget, state.budget.remaining(URL_CHECK_TIMEOUT_MS),
+      );
       if (!approval.allowed) {
         throw new Error(`action target blocked: ${approval.error || "URL policy"}`);
       }
@@ -1205,21 +1130,39 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     // boxes inside cross-origin frames without violating the same-origin boundary.
     stage = "attach debugger";
     trace.step("attach_debugger");
-    debuggerSession = await interactionDebuggerSession(state, session, tabId);
+    debuggerSession = await interactionDebuggerSession(state, session, tabId, state.budget.deadline);
     debuggerSession.policyFailure = null;
 
-    let skipClick = actionStatus.replayed;
-    if (action === "click" && condition && !skipClick && !refreshReason) {
+    /** A queued click can outlive both the requested condition and its original document. */
+    const clickFrame = () => state.budget.run("click document lookup",
+      () => chrome.webNavigation.getFrame({ tabId, frameId: 0 }), 2000);
+
+    /** Skip satisfied conditions without recording a receipt. Never click on an uncertain result. */
+    const shouldSkipClick = async () => {
+      state.budget.check();
       trace.step("check_condition_before_click");
-      const before = await observePageCondition(tabId, condition, 500, debuggerSession, true);
+      const before = await observePageCondition(
+        tabId, condition, state.budget.remaining(500), debuggerSession, true, state.budget.signal,
+      );
       if (before === "matched") {
         actionStatus.condition = "already_matched";
-        skipClick = true;
-      } else if (before === "interrupted" && debuggerSession.dialog) {
+        return true;
+      }
+      if (before === "interrupted" && debuggerSession.dialog) return true;
+      if (before !== "not_matched") {
+        throw new Error("could not check the page condition before clicking; observe the page first");
+      }
+      return false;
+    };
+
+    let skipClick = actionStatus.replayed;
+    let originalFrame;
+    if (action === "click" && condition && !skipClick && !refreshReason) {
+      originalFrame = await clickFrame();
+      skipClick = await shouldSkipClick();
+      if (debuggerSession.dialog) {
         await replyOpenDialog(tabId, screenshotState, debuggerSession.dialog);
         return;
-      } else if (before !== "not_matched") {
-        throw new Error("could not check the page condition before clicking; observe the page first");
       }
     }
 
@@ -1236,22 +1179,32 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
       try {
         trace.step("action");
         if (state.socket !== socket) throw new Error("browser bridge disconnected during interaction");
-        checkInteractionDeadline(message);
+        state.budget.check();
         if (needsActiveTab) {
           stage = "activate managed interaction tab";
           restoreFocusedWindowId = await focusManagedInteractionWindow(
-            session, tab, forceFocus, action === "click" || action === "dialog",
+            session, tab, forceFocus, action === "click" || action === "dialog", state.budget,
           );
         }
-        checkInteractionDeadline(message);
+        state.budget.check();
+        if (action === "click" && condition && !skipClick && !refreshReason) {
+          stage = "recheck queued click";
+          if (await shouldSkipClick()) return;
+          const frame = await clickFrame();
+          if (!originalFrame?.documentId || frame?.documentId !== originalFrame.documentId
+            || frame.url !== currentUrl || frame.errorOccurred) {
+            throw new Error("click target changed while waiting; take a fresh snapshot");
+          }
+          state.budget.check();
+        }
         if (needsActiveTab) {
           // Cancel stalled CDP input without replaying it or abandoning a pending URL check.
           timer = setTimeout(() => {
             inputExpired = true;
             if (!debuggerSession.dialog && debuggerSession.guardTasks.size === 0) {
-              void chrome.debugger.detach(debuggerSession.target).catch(() => {});
+              void closeInteractionDebugger(session, debuggerSession, true);
             }
-          }, INTERACTION_INPUT_TIMEOUT_MS);
+          }, state.budget.remaining(INTERACTION_INPUT_TIMEOUT_MS));
         }
         if (action === "dialog") {
           stage = "handle native dialog";
@@ -1263,18 +1216,18 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
           /** Persist an attempted click before mouse down and record acknowledgement after release. */
           const recordClickInput = async (input) => {
             if (input === "sent") actionStatus.input = "sent";
-            if (input === "unknown") checkInteractionDeadline(message);
+            if (input === "unknown") state.budget.check();
             await receipt?.record(input);
             if (input === "unknown") {
-              checkInteractionDeadline(message);
+              state.budget.check();
               if (inputExpired || state.socket !== socket) {
                 throw new Error("click input expired before dispatch");
               }
             }
             actionStatus.input = input;
           };
-          await executeInteractionAction(
-            tabId, action, args, debuggerSession.target, clickPoint, trace, recordClickInput,
+          navigated = await executeInteractionAction(
+            tabId, action, args, debuggerSession.target, clickPoint, trace, recordClickInput, state.budget,
           );
           if (action !== "snapshot") actionStatus.input = "sent";
         }
@@ -1302,7 +1255,7 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     };
     if (needsActiveTab) {
       trace.step("input_queue");
-      await runInteractionTask(interactionInputQueue, "focus", applyAction);
+      await scheduler.input(applyAction, state.budget);
     } else {
       await applyAction();
     }
@@ -1313,16 +1266,15 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
       const waitMs = boundedWait(args.wait_ms, action === "snapshot" ? 500 : 300);
       if (condition) {
         // Reserve part of the bridge budget for the resulting screenshot and response.
-        const remaining = Number.isFinite(message.deadline_ms)
-          ? Math.max(0, message.deadline_ms - Date.now() - 1000)
-          : waitMs;
         const observed = await observePageCondition(
-          tabId, condition, Math.min(waitMs, remaining), debuggerSession,
+          tabId, condition, state.budget.remaining(waitMs, 1000), debuggerSession,
         );
         actionStatus.condition = observed === "not_matched" ? "timed_out" : observed;
         settleResult = observed === "interrupted" ? "dialog" : "settled";
       } else {
-        settleResult = await settleInteractionTabOrDialog(tabId, waitMs, debuggerSession);
+        settleResult = await settleInteractionTabOrDialog(
+          tabId, waitMs, debuggerSession, state.budget, navigated,
+        );
       }
       if (settleResult === "dialog" && debuggerSession.dialog) {
         await replyOpenDialog(
@@ -1333,7 +1285,10 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
         return;
       }
     }
-    if (debuggerSession) await Promise.all([...debuggerSession.guardTasks]);
+    if (debuggerSession.guardTasks.size) {
+      await boundedChrome(Promise.all([...debuggerSession.guardTasks]),
+        state.budget.remaining(URL_CHECK_TIMEOUT_MS), "navigation approval");
+    }
     if (debuggerSession?.policyFailure) {
       throw new Error(`navigation blocked: ${debuggerSession.policyFailure}`);
     }
@@ -1349,9 +1304,11 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
 
     stage = "validate resulting page";
     trace.step("url_policy");
-    const latestTab = await chrome.tabs.get(tabId);
+    const latestTab = await state.budget.run("result tab lookup", () => chrome.tabs.get(tabId), 2000);
     const finalUrl = String(latestTab.url || "");
-    const finalApproval = await requestUrlApproval(state, finalUrl);
+    const finalApproval = await requestUrlApproval(
+      state, finalUrl, state.budget.remaining(URL_CHECK_TIMEOUT_MS),
+    );
     if (!finalApproval.allowed) {
       throw new Error(`resulting page blocked: ${finalApproval.error || "URL policy"}`);
     }
@@ -1359,7 +1316,9 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     trace.step("screenshot");
     let screenshot;
     try {
-      screenshot = await captureInteractionScreenshot(debuggerSession?.target || null);
+      screenshot = await captureInteractionScreenshot(
+        debuggerSession.target, state.budget.remaining(15_000),
+      );
     } catch (error) {
       if (debuggerSession?.dialog) {
         await replyOpenDialog(tabId, screenshotState, debuggerSession.dialog);
@@ -1375,6 +1334,7 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
           tabId,
           screenshot,
           debuggerSession?.target || null,
+          state.budget,
         )
         : await captureInteractionState(
           tabId,
@@ -1396,7 +1356,7 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
     }
     trace.step("cleanup");
     if (debuggerSession) {
-      await closeInteractionDebugger(session);
+      await closeInteractionDebugger(session, debuggerSession);
       debuggerSession = null;
     }
     lastInteractionScreenshots.set(session, {
@@ -1419,9 +1379,14 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
       },
     });
   } catch (error) {
-    if (debuggerSession) {
+    if (debuggerSession && !debuggerSession.dialog) {
       trace.step("cleanup");
-      await closeInteractionDebugger(session);
+      await closeInteractionDebugger(session, debuggerSession);
+    }
+    if (openedBlank && !navigated && !debuggerSession?.dialog) {
+      await tabs.discardBlank(session, tabId).catch((failure) => {
+        console.warn("[browser-mcp-extension] abandoned tab cleanup failed", tabId, failure.message);
+      });
     }
     reply({
       ok: false,
@@ -1434,28 +1399,47 @@ async function dispatchBrowserInteraction(state, message, queuedAt = performance
 }
 
 /** Activate an owned tab inside its window and optionally bring that window to the foreground. */
-async function focusManagedInteractionWindow(session, tab, force, focusWindow) {
-  const managedWindowId = interactionWindows.get(session);
+async function focusManagedInteractionWindow(session, tab, force, focusWindow, budget) {
+  const managedWindowId = tabs.windowId(session);
   if (managedWindowId == null || managedWindowId !== tab.windowId) return null;
   // A queued action may start after another session activated a different tab.
-  const current = await chrome.tabs.get(tab.id);
+  const current = await budget.run("focus tab lookup", () => chrome.tabs.get(tab.id), 2000);
+  budget.check();
   if (current.windowId !== managedWindowId) throw new Error("managed tab changed windows; reopen it");
-  if (current.active === false) await chrome.tabs.update(tab.id, { active: true });
-  if (!force && !focusWindow) return null;
-  const previous = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
-  // Chrome can report this window as last focused while another application covers it.
-  if (!force && previous?.id === managedWindowId) return null;
-  await chrome.windows.update(managedWindowId, { focused: true });
-  // Let Chrome finish activating the page surface before trusted input is dispatched.
-  await new Promise((resolve) => setTimeout(resolve, force ? 150 : 80));
-  if (force && (previous?.id === managedWindowId || previous?.focused !== true)) return null;
-  return previous?.id ?? null;
+  if (!current.active) {
+    await budget.run("tab activation", () => chrome.tabs.update(tab.id, { active: true }), 2000);
+  }
+  let restore = null;
+  if (force || focusWindow) {
+    const previous = await budget.run("focused window lookup",
+      () => chrome.windows.getLastFocused({ windowTypes: ["normal"] }), 2000);
+    // Chrome can report this window as last focused while another application covers it.
+    if (force || previous?.id !== managedWindowId) {
+      await budget.run("window focus",
+        () => chrome.windows.update(managedWindowId, { focused: true }), 2000);
+      await new Promise((resolve) => setTimeout(resolve, force ? 150 : 80));
+      if (previous?.id !== managedWindowId && (!force || previous?.focused)) restore = previous?.id;
+    }
+  }
+  // Native focus changes cannot be canceled. Reject stale input even if an earlier update arrived late.
+  if (!current.active || force || focusWindow) {
+    const [live, focused] = await budget.run("verify input focus", () => Promise.all([
+      chrome.tabs.get(tab.id),
+      force || focusWindow ? chrome.windows.getLastFocused({ windowTypes: ["normal"] }) : null,
+    ]), 2000);
+    if (!live.active || live.windowId !== managedWindowId
+      || ((force || focusWindow) && focused?.id !== managedWindowId)) {
+      throw new Error("input focus changed while waiting; take a fresh snapshot");
+    }
+  }
+  return restore;
 }
 
-/** Restore the Chrome window that was focused before the managed interaction. */
+/** Give cleanup its own short deadline even when the original request has expired. */
 async function restoreInteractionWindowFocus(windowId) {
   if (windowId == null) return;
-  await chrome.windows.update(windowId, { focused: true }).catch(() => {});
+  await boundedChrome(chrome.windows.update(windowId, { focused: true }), 1000,
+    "restore window focus").catch(() => {});
 }
 
 /** Resolve an element reference or screenshot coordinate to one CSS viewport point. */
@@ -1572,80 +1556,6 @@ async function interactionNavigationTarget(tabId, action, args, clickPoint = nul
   return typeof result === "string" ? result : null;
 }
 
-/** Return one session-owned debugger that guards navigations for the tab's lifetime. */
-async function interactionDebuggerSession(state, session, tabId) {
-  const existing = interactionDebuggers.get(session);
-  if (existing?.target?.tabId === tabId) return existing;
-  if (existing) await closeInteractionDebugger(session);
-  const target = await attachInteractionDebugger(tabId);
-  const debuggerSession = {
-    session,
-    target,
-    guardTasks: new Set(),
-    policyFailure: null,
-    dialog: null,
-    dialogOpened: null,
-    resolveDialogOpened: null,
-    listener: null,
-  };
-  resetInteractionDialogSignal(debuggerSession);
-  debuggerSession.listener = (source, method, params) => {
-    if (!source || source.tabId !== tabId) return;
-    if (method === "Page.javascriptDialogOpening") {
-      debuggerSession.dialog = {
-        type: String(params?.type || "alert"),
-        message: String(params?.message || "").slice(0, 10_000),
-        default_prompt: String(params?.defaultPrompt || "").slice(0, 10_000),
-      };
-      console.debug("[browser-mcp-extension] native dialog opened", {
-        session,
-        type: debuggerSession.dialog.type,
-      });
-      debuggerSession.resolveDialogOpened?.("dialog");
-      return;
-    }
-    if (method === "Page.javascriptDialogClosed") {
-      console.debug("[browser-mcp-extension] native dialog closed; visual state invalidated", {
-        session,
-        accepted: Boolean(params?.result),
-      });
-      debuggerSession.dialog = null;
-      lastInteractionScreenshots.delete(session);
-      resetInteractionDialogSignal(debuggerSession);
-      return;
-    }
-    if (method !== "Fetch.requestPaused") return;
-    const task = (async () => {
-      const approval = await requestUrlApproval(state, params.request?.url || "");
-      if (approval.allowed) {
-        await chrome.debugger.sendCommand(target, "Fetch.continueRequest", {
-          requestId: params.requestId,
-        });
-      } else {
-        debuggerSession.policyFailure = approval.error || "navigation blocked by URL policy";
-        await chrome.debugger.sendCommand(target, "Fetch.failRequest", {
-          requestId: params.requestId,
-          errorReason: "BlockedByClient",
-        });
-      }
-    })().catch((error) => {
-      debuggerSession.policyFailure = `URL guard failed: ${error?.message || error}`;
-    });
-    debuggerSession.guardTasks.add(task);
-    void task.finally(() => debuggerSession.guardTasks.delete(task));
-  };
-  chrome.debugger.onEvent.addListener(debuggerSession.listener);
-  interactionDebuggers.set(session, debuggerSession);
-  return debuggerSession;
-}
-
-/** Reset the one-shot signal used to interrupt page settling when a dialog opens. */
-function resetInteractionDialogSignal(debuggerSession) {
-  debuggerSession.dialogOpened = new Promise((resolve) => {
-    debuggerSession.resolveDialogOpened = resolve;
-  });
-}
-
 /** Accept or dismiss the currently open Chrome-native dialog exactly once. */
 async function executeNativeDialog(debuggerSession, args) {
   if (!debuggerSession?.dialog) return false;
@@ -1657,7 +1567,7 @@ async function executeNativeDialog(debuggerSession, args) {
   if (action === "accept" && typeof args.prompt_text === "string") {
     parameters.promptText = args.prompt_text;
   }
-  await chrome.debugger.sendCommand(
+  await sendDebuggerCommand(
     debuggerSession.target,
     "Page.handleJavaScriptDialog",
     parameters,
@@ -1689,176 +1599,25 @@ function interactionDialogVisualState(tab, screenshotState, dialog) {
   return { state, screenshot_data: screenshotState.screenshotData };
 }
 
-/** Release one persistent interaction debugger and its navigation listener. */
-async function closeInteractionDebugger(session) {
-  const debuggerSession = interactionDebuggers.get(session);
-  if (!debuggerSession) return;
-  interactionDebuggers.delete(session);
-  if (debuggerSession.listener) chrome.debugger.onEvent.removeListener(debuggerSession.listener);
-  try {
-    await chrome.debugger.sendCommand(debuggerSession.target, "Fetch.disable", {});
-  } catch {}
-  try {
-    await chrome.debugger.detach(debuggerSession.target);
-  } catch {}
-}
-
-/** Attach and initialize CDP atomically, retrying Chrome's short detach handoff window. */
-async function attachInteractionDebugger(tabId) {
-  const target = { tabId };
-  let lastError = null;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      await chrome.debugger.attach(target, "1.3");
-      await chrome.debugger.sendCommand(target, "Page.enable", {});
-      await chrome.debugger.sendCommand(target, "Fetch.enable", {
-        patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }],
-      });
-      return target;
-    } catch (error) {
-      lastError = error;
-      try {
-        await chrome.debugger.detach(target);
-      } catch {}
-      await new Promise((resolve) => setTimeout(resolve, attempt * 150));
-    }
-  }
-  throw new Error(`unable to attach Chrome interaction debugger: ${lastError?.message || lastError}`);
-}
-
-/** Close an allocated tab and clear its cached screenshot and debugger state. */
-async function closeManagedInteractionTab(session, { requireOwned = false, reason } = {}) {
-  const tabId = interactiveTabs.get(session);
-  if (tabId == null) return false;
-  const windowId = interactionWindows.get(session);
-  if (windowId == null && requireOwned) return false;
-  if (windowId != null) {
-    try {
-      await chrome.tabs.remove(tabId);
-    } catch (error) {
-      const remaining = await chrome.tabs.get(tabId).catch(() => null);
-      if (remaining) throw error;
-    }
-    logBrowserTab("closed", { kind: "interaction", session, tabId, reason });
-  }
-  await deleteInteractionSession(session);
-  lastInteractionScreenshots.delete(session);
-  observedDocumentCommits.delete(tabId);
-  await forgetClickReceipts(tabId).catch(() => {});
-  await closeInteractionDebugger(session);
-  return windowId != null;
-}
-
-/** Reclaim idle temporary tabs when the shared window reaches capacity. */
-async function reserveInteractionTab(port) {
-  const prefix = `${port}:`;
-  const sessions = [...interactionWindows.keys()];
-  if (sessions.length < MAX_INTERACTION_TABS) return;
-  const candidates = sessions.filter((key) =>
-    !interactionSessionUsage.get(key)?.keepOpen
-    && !interactionQueues.has(key)
-    && !interactionDebuggers.get(key)?.dialog);
-  candidates.sort((a, b) =>
-    interactionSessionUsage.get(a).lastUsed - interactionSessionUsage.get(b).lastUsed);
-  // Upgrades can inherit more than five tabs from the old per-connection windows.
-  const needed = sessions.length - MAX_INTERACTION_TABS + 1;
-  if (candidates.length < needed) {
-    const ownSessions = sessions.filter((key) => key.startsWith(prefix))
-      .map((key) => key.slice(prefix.length));
-    const detail = ownSessions.length ? `; sessions in this connection: ${ownSessions.join(", ")}` : "";
-    throw new Error(`no room in the shared window: managed sessions are kept open or busy${detail}`);
-  }
-  for (const key of candidates.slice(0, needed)) {
-    await closeManagedInteractionTab(key, { reason: "capacity" });
-  }
-}
-
-/** Open an inactive tab in the profile's owned window, sharing it across bridge connections. */
-async function openManagedInteractionTab() {
-  for (const [key, windowId] of interactionWindows) {
-    const sibling = await chrome.tabs.get(interactiveTabs.get(key)).catch(() => null);
-    if (sibling?.windowId !== windowId) continue;
-    const tab = await chrome.tabs.create({ windowId, url: "about:blank", active: false });
-    if (tab.id == null) throw new Error("Chrome did not create an isolated interaction tab");
-    return tab;
-  }
-  const window = await chrome.windows.create({ url: "about:blank", focused: false, type: "normal" });
-  const [tab] = window.tabs || [];
-  if (tab?.id == null || window.id == null) {
-    if (window.id != null) await chrome.windows.remove(window.id).catch(() => {});
-    throw new Error("Chrome did not create an isolated interaction window");
-  }
-  return tab;
-}
-
-/** Resolve a session under the registry queue, releasing it before navigation and page capture. */
-async function interactionTab(state, requestedSession, action, requestedUrl, keepOpen, message = {}) {
-  const name = String(requestedSession || "default");
-  const session = `${state.port}:${name}`;
-  return runInteractionTask(interactionRegistryQueue, "registry", async () => {
-    await interactionHydration;
-    checkInteractionDeadline(message);
-    const canOpen = action === "snapshot" && typeof requestedUrl === "string"
-      && /^https?:\/\//i.test(requestedUrl);
-    const existingId = interactiveTabs.get(session);
-    if (existingId != null) {
-      const existing = await chrome.tabs.get(existingId).catch(() => null);
-      const windowId = interactionWindows.get(session);
-      if (existing && /^https?:\/\//i.test(String(existing.url || ""))
-        && (windowId === existing.windowId || windowId == null && !canOpen)) {
-        await setInteractionSession(session, existingId, windowId, keepOpen);
-        logBrowserTab("reused", {
-          kind: "interaction", session, tabId: existingId, requestId: message.id,
-        });
-        return existing;
-      }
-      if (existing && !canOpen) {
-        throw new Error("managed tab is no longer on a public webpage or moved; reopen with browser_snapshot and url");
-      }
-      await closeManagedInteractionTab(session, { reason: "replaced" });
-    }
-    if (canOpen) {
-      await reserveInteractionTab(state.port);
-      const tab = await openManagedInteractionTab();
-      await setInteractionSession(session, tab.id, tab.windowId, keepOpen);
-      logBrowserTab("created", {
-        kind: "interaction", session, tabId: tab.id, requestId: message.id,
-      });
-      return tab;
-    }
-    if (action !== "snapshot" || name !== "default") {
-      throw new Error(`managed session "${name}" is not open; call browser_snapshot with url and this session`);
-    }
-    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (active?.id == null || !/^https?:\/\//i.test(String(active.url || ""))
-      || [...interactiveTabs.values()].includes(active.id)) {
-      throw new Error("no unmanaged public webpage is active; provide url to browser_snapshot");
-    }
-    await setInteractionSession(session, active.id, null, keepOpen);
-    logBrowserTab("borrowed", {
-      kind: "interaction", session, tabId: active.id, requestId: message.id,
-    });
-    return active;
-  });
-}
-
-/** Execute the requested action while the debugger navigation guard is attached. */
-async function executeInteractionAction(tabId, action, args, debuggerTarget, clickPoint, trace, recordClickInput) {
+/** Execute the requested action while the debugger guards navigation. Return true for a new load. */
+async function executeInteractionAction(tabId, action, args, debuggerTarget, clickPoint, trace, recordClickInput, budget) {
   if (action === "snapshot") {
     if (args.url != null) {
       const url = String(args.url);
       if (!/^https?:\/\//i.test(url)) throw new Error("browser_snapshot requires an http(s) URL");
-      const current = await chrome.tabs.get(tabId);
+      const current = await budget.run("navigation tab lookup", () => chrome.tabs.get(tabId), 2000);
+      budget.check();
       if (String(current.url || "") !== url) {
         trace.step("navigate");
         await chrome.tabs.update(tabId, { url });
         logBrowserTab("navigation_started", { tabId });
+        return true;
       }
     }
-    return;
+    return false;
   }
   if (action === "click") {
-    await executeTrustedClick(debuggerTarget, clickPoint, recordClickInput);
+    await executeTrustedClick(debuggerTarget, clickPoint, budget, recordClickInput);
     return;
   }
   if (action === "scroll") {
@@ -1892,7 +1651,7 @@ async function executeInteractionAction(tabId, action, args, debuggerTarget, cli
   }
   if (action === "upload") {
     const frames = await listInjectableInteractionFrames(debuggerTarget);
-    await executeUpload(debuggerTarget, args, frames);
+    await executeUpload(debuggerTarget, args, frames, budget);
     return;
   }
   if (action === "select") {
@@ -1903,7 +1662,7 @@ async function executeInteractionAction(tabId, action, args, debuggerTarget, cli
 /** List the webpage frames an interaction script may enter, browser-owned ones excluded. */
 async function listInjectableInteractionFrames(debuggerTarget) {
   if (!debuggerTarget) return [];
-  const { frameTree } = await chrome.debugger.sendCommand(
+  const { frameTree } = await sendDebuggerCommand(
     debuggerTarget,
     "Page.getFrameTree",
     {},
@@ -1928,8 +1687,9 @@ function isForeignExtensionFrameError(error) {
 }
 
 /** Remove foreign-extension iframe containers while preserving every ordinary webpage frame. */
-async function removeForeignExtensionFrames(tabId) {
-  const tab = await chrome.tabs.get(tabId);
+async function removeForeignExtensionFrames(tabId, budget) {
+  const tab = await budget.run("frame tab lookup", () => chrome.tabs.get(tabId), 2000);
+  budget.check();
   if (!/^https?:\/\//i.test(String(tab.url || ""))) return;
   await executeInteractionFrames(tabId, {
     world: "MAIN",
@@ -1998,7 +1758,7 @@ function flattenInteractionFrameTree(frameTree) {
 async function readInteractionBackendNodes(debuggerTarget) {
   const references = new Map();
   if (!debuggerTarget) return { references };
-  const { frameTree } = await chrome.debugger.sendCommand(debuggerTarget, "Page.getFrameTree", {});
+  const { frameTree } = await sendDebuggerCommand(debuggerTarget, "Page.getFrameTree", {});
   const expression = `(() => {
     const roots = [document];
     for (let index = 0; index < roots.length; index += 1) {
@@ -2013,25 +1773,25 @@ async function readInteractionBackendNodes(debuggerTarget) {
   for (const frame of flattenInteractionFrameTree(frameTree)) {
     if (!interactionFrameIsInjectable(frame)) continue;
     try {
-      const world = await chrome.debugger.sendCommand(debuggerTarget, "Page.createIsolatedWorld", {
+      const world = await sendDebuggerCommand(debuggerTarget, "Page.createIsolatedWorld", {
         frameId: frame.id,
         worldName: "browser-mcp-interaction",
       });
-      const evaluation = await chrome.debugger.sendCommand(debuggerTarget, "Runtime.evaluate", {
+      const evaluation = await sendDebuggerCommand(debuggerTarget, "Runtime.evaluate", {
         expression,
         contextId: world.executionContextId,
         returnByValue: false,
       });
       const arrayObjectId = evaluation?.result?.objectId;
       if (!arrayObjectId) continue;
-      const properties = await chrome.debugger.sendCommand(debuggerTarget, "Runtime.getProperties", {
+      const properties = await sendDebuggerCommand(debuggerTarget, "Runtime.getProperties", {
         objectId: arrayObjectId,
         ownProperties: true,
       });
       for (const property of properties?.result || []) {
         const objectId = property?.value?.objectId;
         if (!objectId || !/^\d+$/.test(String(property.name || ""))) continue;
-        const description = await chrome.debugger.sendCommand(debuggerTarget, "DOM.describeNode", {
+        const description = await sendDebuggerCommand(debuggerTarget, "DOM.describeNode", {
           objectId,
           depth: 0,
         });
@@ -2054,7 +1814,7 @@ async function readInteractionBackendNodes(debuggerTarget) {
 
 /** Return the viewport box CDP reports in main-frame CSS coordinates. */
 async function interactionBackendBox(debuggerTarget, target) {
-  const { model } = await chrome.debugger.sendCommand(debuggerTarget, "DOM.getBoxModel", {
+  const { model } = await sendDebuggerCommand(debuggerTarget, "DOM.getBoxModel", {
     objectId: target.objectId,
   });
   const quad = model?.border || model?.content;
@@ -2070,11 +1830,12 @@ async function interactionBackendBox(debuggerTarget, target) {
 }
 
 /** Send one trusted Chrome mouse click to a point captured in the latest screenshot. */
-async function executeTrustedClick(debuggerTarget, clickPoint, recordClickInput) {
+async function executeTrustedClick(debuggerTarget, clickPoint, budget, recordClickInput) {
   if (!debuggerTarget) throw new Error("trusted click requires an attached Chrome debugger");
   if (!clickPoint || !Number.isFinite(clickPoint.x) || !Number.isFinite(clickPoint.y)) {
     throw new Error("trusted click requires a point from the latest screenshot");
   }
+  budget.check();
   await dispatchTrustedPointerMove(debuggerTarget, clickPoint);
   const hoverNode = await readInteractionHoverNode(debuggerTarget, clickPoint);
   console.debug("[browser-mcp-extension] trusted visual click", {
@@ -2082,8 +1843,9 @@ async function executeTrustedClick(debuggerTarget, clickPoint, recordClickInput)
     y: clickPoint.y,
     hoverBackendNodeId: hoverNode?.backendNodeId ?? null,
   });
+  budget.check();
   await recordClickInput?.("unknown");
-  await dispatchTrustedPointClick(debuggerTarget, clickPoint, false);
+  await dispatchTrustedPointClick(debuggerTarget, clickPoint, budget);
   await recordClickInput?.("sent");
 }
 
@@ -2091,13 +1853,13 @@ async function executeTrustedClick(debuggerTarget, clickPoint, recordClickInput)
 async function readInteractionHoverNode(debuggerTarget, point) {
   // Mouse input uses viewport CSS pixels, but the DOM hit test uses document CSS pixels.
   // Read the live viewport origin after pointer movement so scroll offsets stay current.
-  const { cssVisualViewport } = await chrome.debugger.sendCommand(
+  const { cssVisualViewport } = await sendDebuggerCommand(
     debuggerTarget, "Page.getLayoutMetrics", {},
   );
   if (!Number.isFinite(cssVisualViewport?.pageX) || !Number.isFinite(cssVisualViewport?.pageY)) {
     throw new Error("Chrome returned no CSS visual viewport origin for click hit testing");
   }
-  const hit = await chrome.debugger.sendCommand(debuggerTarget, "DOM.getNodeForLocation", {
+  const hit = await sendDebuggerCommand(debuggerTarget, "DOM.getNodeForLocation", {
     x: Math.round(cssVisualViewport.pageX + point.x),
     y: Math.round(cssVisualViewport.pageY + point.y),
     includeUserAgentShadowDOM: true,
@@ -2178,12 +1940,12 @@ async function executeTrustedPress(tabId, key, elementId, debuggerTarget) {
     windowsVirtualKeyCode: definition.keyCode,
     nativeVirtualKeyCode: definition.keyCode,
   };
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchKeyEvent", {
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchKeyEvent", {
     type: definition.text ? "keyDown" : "rawKeyDown",
     ...shared,
     ...(definition.text ? { text: definition.text, unmodifiedText: definition.text } : {}),
   });
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchKeyEvent", {
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchKeyEvent", {
     type: "keyUp",
     ...shared,
   });
@@ -2248,7 +2010,7 @@ async function executeScroll(tabId, args, debuggerTarget) {
   const [deltaX, deltaY] = deltas[String(args.direction || "down")] || deltas.down;
   const point = await resolveScrollPoint(tabId, args);
   await dispatchTrustedPointerMove(debuggerTarget, point);
-  await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchMouseEvent", {
+  await sendDebuggerCommand(debuggerTarget, "Input.dispatchMouseEvent", {
     type: "mouseWheel",
     x: point.x,
     y: point.y,
@@ -2314,10 +2076,10 @@ async function enterText(tabId, elementId, text, clear, debuggerTarget) {
   );
   if (!result || result.error) throw new Error(result?.error || "text target unavailable");
   try {
-    await chrome.debugger.sendCommand(debuggerTarget, "Input.insertText", { text });
+    await sendDebuggerCommand(debuggerTarget, "Input.insertText", { text });
   } catch (error) {
     if (!String(error?.message || error).toLowerCase().includes("method")) throw error;
-    await chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchKeyEvent", {
+    await sendDebuggerCommand(debuggerTarget, "Input.dispatchKeyEvent", {
       type: "char",
       text,
       unmodifiedText: text,
@@ -2351,12 +2113,15 @@ async function executeSelect(tabId, elementId, requestedValue) {
 }
 
 /** Wait for top-level navigation when present, then allow bounded SPA rendering time. */
-async function settleInteractionTab(tabId, waitMs, signal = null) {
+async function settleInteractionTab(tabId, waitMs, budget, navigating, signal = null) {
+  const loadMs = budget.remaining(navigating ? PAGE_LOAD_TIMEOUT_MS : 4000, 1000);
+  if (!loadMs) return;
   try {
-    await waitForTabComplete(tabId, PAGE_LOAD_TIMEOUT_MS, signal);
+    await waitForTabComplete(tabId, loadMs, signal);
   } catch (error) {
     if (!String(error?.message || error).includes("tab load timeout")) throw error;
   }
+  waitMs = budget.remaining(waitMs, 1000);
   if (waitMs > 0 && !signal?.aborted) {
     await new Promise((resolve) => {
       const timer = setTimeout(resolve, waitMs);
@@ -2369,19 +2134,25 @@ async function settleInteractionTab(tabId, waitMs, signal = null) {
 }
 
 /** Settle page rendering unless a Chrome-native dialog starts blocking the tab. */
-async function settleInteractionTabOrDialog(tabId, waitMs, debuggerSession) {
+async function settleInteractionTabOrDialog(tabId, waitMs, debuggerSession, budget, navigating) {
   if (debuggerSession?.dialog) return "dialog";
   if (!debuggerSession?.dialogOpened) {
-    await settleInteractionTab(tabId, waitMs);
+    await settleInteractionTab(tabId, waitMs, budget, navigating, budget.signal);
     return "settled";
   }
   const controller = new AbortController();
-  const result = await Promise.race([
-    settleInteractionTab(tabId, waitMs, controller.signal).then(() => "settled"),
-    debuggerSession.dialogOpened,
-  ]);
-  if (result === "dialog") controller.abort();
-  return result;
+  const cancel = () => controller.abort();
+  budget.signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    budget.check();
+    return await Promise.race([
+      settleInteractionTab(tabId, waitMs, budget, navigating, controller.signal).then(() => "settled"),
+      debuggerSession.dialogOpened,
+    ]);
+  } finally {
+    controller.abort();
+    budget.signal?.removeEventListener("abort", cancel);
+  }
 }
 
 /** Clamp agent-controlled rendering waits to the documented interaction limit. */
@@ -2391,9 +2162,15 @@ function boundedWait(value, fallback) {
 }
 
 /** Capture the page surface that shares coordinates with trusted CDP mouse input. */
-async function captureInteractionScreenshot(debuggerTarget) {
+async function captureInteractionScreenshot(debuggerTarget, timeout = 15_000) {
+  if (timeout <= 0) throw new Error("screenshot deadline expired");
+  return boundedChrome(capturePageSurface(debuggerTarget), timeout, "screenshot capture");
+}
+
+/** Decode the captured surface without issuing additional debugger commands. */
+async function capturePageSurface(debuggerTarget) {
   if (!debuggerTarget) throw new Error("page-surface screenshot requires an attached Chrome debugger");
-  const captured = await chrome.debugger.sendCommand(debuggerTarget, "Page.captureScreenshot", {
+  const captured = await sendDebuggerCommand(debuggerTarget, "Page.captureScreenshot", {
     format: "jpeg",
     quality: 80,
     fromSurface: true,
@@ -2412,11 +2189,11 @@ async function captureInteractionScreenshot(debuggerTarget) {
 }
 
 /** Return a screenshot-only click result using layout metrics without page DOM traversal. */
-async function captureVisualClickState(tabId, screenshot, debuggerTarget) {
+async function captureVisualClickState(tabId, screenshot, debuggerTarget, budget) {
   if (!debuggerTarget) throw new Error("visual click capture requires an attached Chrome debugger");
   const [tab, metrics] = await Promise.all([
-    chrome.tabs.get(tabId),
-    chrome.debugger.sendCommand(debuggerTarget, "Page.getLayoutMetrics", {}),
+    budget.run("click tab lookup", () => chrome.tabs.get(tabId), 2000),
+    sendDebuggerCommand(debuggerTarget, "Page.getLayoutMetrics", {}),
   ]);
   const viewport = metrics?.cssVisualViewport || metrics?.visualViewport || {};
   const content = metrics?.cssContentSize || metrics?.contentSize || {};
@@ -2577,7 +2354,7 @@ async function captureInteractionState(tabId, action, screenshot, debuggerTarget
       },
     }, true);
   } catch (error) {
-    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const tab = await boundedChrome(chrome.tabs.get(tabId), 2000, "failed capture lookup").catch(() => null);
     throw new Error(
       `page-state script failed at ${String(tab?.url || "closed")}: ${error?.message || error}`,
     );
@@ -2715,16 +2492,16 @@ async function runZhihuSearch(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.zhihu.com/" }, state.port);
+    const tab = await openBackgroundTab({ url: "https://www.zhihu.com/" }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Zhihu search tab");
-    await waitForTabComplete(tabId);
-    const [{ result } = {}] = await chrome.scripting.executeScript({
+    await waitForSiteTab(tabId, state.budget);
+    const [{ result } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       args: [endpoint.toString(), ZHIHU_FETCH_ATTEMPTS, ZHIHU_RETRY_BACKOFF_MS],
       func: zhihuApiFetch,
-    });
+    }));
     if (!result || result.error) {
       throw new Error(result?.error || "Zhihu search script returned no data");
     }
@@ -2756,10 +2533,10 @@ async function runZhihuInvitations(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.zhihu.com/" }, state.port);
+    const tab = await openBackgroundTab({ url: "https://www.zhihu.com/" }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Zhihu invitations tab");
-    await waitForTabComplete(tabId);
+    await waitForSiteTab(tabId, state.budget);
     // One injected fetch per page, so every page gets its own retry budget rather than the
     // whole walk dying on a single transient rejection.
     const initialUrl = endpoint.toString();
@@ -2768,12 +2545,12 @@ async function runZhihuInvitations(state, args, reply) {
     let complete = false;
     let nextOffset = null;
     for (let pageNumber = 0; pageNumber < maxPages; pageNumber += 1) {
-      const [{ result } = {}] = await chrome.scripting.executeScript({
+      const [{ result } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
         args: [currentUrl, ZHIHU_FETCH_ATTEMPTS, ZHIHU_RETRY_BACKOFF_MS],
         func: zhihuApiFetch,
-      });
+      }));
       if (!result || result.error) {
         throw new Error(result?.error || "Zhihu invitations script returned no data");
       }
@@ -2803,7 +2580,7 @@ async function runZhihuInvitations(state, args, reply) {
 /** Move Chrome's trusted mouse pointer to one CSS viewport point. */
 async function dispatchTrustedPointerMove(debugTarget, point) {
   const position = { x: Number(point.x), y: Number(point.y) };
-  await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", {
+  await sendDebuggerCommand(debugTarget, "Input.dispatchMouseEvent", {
     type: "mouseMoved",
     button: "none",
     buttons: 0,
@@ -2811,18 +2588,19 @@ async function dispatchTrustedPointerMove(debugTarget, point) {
   });
 }
 
-/** Dispatch one trusted click at an already validated viewport point without retrying it. */
-async function dispatchTrustedPointClick(debugTarget, point, movePointer = true) {
+/** Press and release once after the caller has hovered and validated the target. */
+async function dispatchTrustedPointClick(debugTarget, point, budget) {
   const position = { x: Number(point.x), y: Number(point.y) };
-  if (movePointer) await dispatchTrustedPointerMove(debugTarget, position);
-  await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", {
+  // A hover or receipt write may have outlived the request. Once pressed, always attempt release.
+  budget.check();
+  await sendDebuggerCommand(debugTarget, "Input.dispatchMouseEvent", {
     type: "mousePressed",
     button: "left",
     buttons: 1,
     clickCount: 1,
     ...position,
   });
-  await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", {
+  await sendDebuggerCommand(debugTarget, "Input.dispatchMouseEvent", {
     type: "mouseReleased",
     button: "left",
     buttons: 0,
@@ -2843,55 +2621,32 @@ async function readEngagementControl(tabId, reader, action, extraArgs = []) {
 }
 
 /** Wait until hydration exposes the same valid engagement state twice in succession. */
-async function waitForStableEngagementControl(tabId, reader, action, platform) {
+async function waitForStableEngagementControl(read, action, platform, budget) {
   let previous = null;
   let last = null;
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    last = await readEngagementControl(tabId, reader, action);
-    if (!last.error) {
-      if (
-        previous
-        && previous.active === last.active
-        && previous.stateMarker === last.stateMarker
-      ) {
-        return last;
-      }
-      previous = last;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    last = await read();
+    if (!last.error && previous && previous.active === last.active
+      && previous.stateMarker === last.stateMarker) return last;
+    previous = last.error ? null : last;
+    await budget.delay(400);
   }
   throw new Error(last?.error || `${platform} ${action} control did not stabilize`);
 }
 
 /** Poll only for verification after one click; never resend a mutation. */
-async function waitForEngagementState(tabId, reader, action, expected, platform) {
+async function waitForEngagementState(read, action, expected, platform, budget) {
   let last = null;
   for (let attempt = 0; attempt < 12; attempt += 1) {
-    last = await readEngagementControl(tabId, reader, action);
+    last = await read();
     if (!last.error && last.active === expected) return last;
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await budget.delay(500);
   }
   const marker = last?.stateMarker || last?.error || "unknown";
   throw new Error(
     `${platform} ${action} click was sent once but final state was not verified (${marker}); `
       + "the click was not retried",
   );
-}
-
-/** Create a non-focused desktop window so site engagement controls keep their stable layout. */
-async function createEngagementWindow(url, platform) {
-  const createdWindow = await chrome.windows.create({
-    url,
-    focused: false,
-    type: "normal",
-    width: 1512,
-    height: 900,
-  });
-  const [tab] = createdWindow.tabs || [];
-  if (tab?.id == null || createdWindow.id == null) {
-    throw new Error(`Chrome did not create an isolated ${platform} engagement window`);
-  }
-  return { tabId: tab.id, windowId: createdWindow.id };
 }
 
 /** Dispatch one Xiaohongshu read adapter without exposing generic page mutation. */
@@ -2973,7 +2728,7 @@ async function dispatchXhsMutation(state, message) {
       byte.toString(16).padStart(2, "0")).join("");
     name = `xhs-${suffix}`;
   }
-  void scheduleBrowserSessionTask(state, name, (queuedAt) =>
+  await scheduleBrowserSessionTask(state, name, (queuedAt) =>
     runXhsMutation(state, name, message, reply, queuedAt));
 }
 
@@ -2992,32 +2747,38 @@ async function runXhsMutation(state, name, message, reply, queuedAt) {
   const session = `${state.port}:${name}`;
   const trace = startBrowserOperation(state, message, `xhs_${action}`, name, queuedAt);
   const actionStatus = { input: "not_sent", condition: "not_checked", replayed: false };
-  const openTarget = temporary && !interactiveTabs.has(session);
+  let created = false;
   let verified = false;
   let debuggerSession = null;
   let tabId = null;
   try {
     trace.step("resolve_tab");
-    checkInteractionDeadline(message);
+    state.budget.check();
     const targetUrl = target.toString();
-    const approval = await requestUrlApproval(state, targetUrl);
+    const approval = await requestUrlApproval(
+      state, targetUrl, state.budget.remaining(URL_CHECK_TIMEOUT_MS),
+    );
     if (!approval.allowed) throw new Error(approval.error || "XHS note URL blocked");
 
-    const tab = await interactionTab(
-      state, name, openTarget ? "snapshot" : "read", openTarget ? targetUrl : null, null, message,
+    const { tab, created: opened } = await interactionTab(
+      state, name, temporary ? "resume" : "read", temporary ? targetUrl : null, null, message,
     );
+    created = opened;
     tabId = tab.id;
-    debuggerSession = await interactionDebuggerSession(state, session, tabId);
+    debuggerSession = await interactionDebuggerSession(state, session, tabId, state.budget.deadline);
     if (debuggerSession.dialog) throw new Error("close the native dialog before observing XHS");
-    if (openTarget) {
+    if (created) {
       trace.step("navigate");
+      state.budget.check();
       await chrome.tabs.update(tabId, { url: targetUrl });
       logBrowserTab("navigation_started", { tabId, session });
-      await waitForTabComplete(tabId);
+      await waitForSiteTab(tabId, state.budget);
     }
-    const { url } = await chrome.tabs.get(tabId);
+    const { url } = await state.budget.run("site tab lookup", () => chrome.tabs.get(tabId), 2000);
     if (!url || xhsNoteId(url) !== noteId) throw new Error("open the requested XHS note in this session first");
-    const pageApproval = await requestUrlApproval(state, url);
+    const pageApproval = await requestUrlApproval(
+      state, url, state.budget.remaining(URL_CHECK_TIMEOUT_MS),
+    );
     if (!pageApproval.allowed) throw new Error(pageApproval.error || "current XHS page blocked");
 
     // Keep an unresolved desired-state click in the same tab from being sent a second time.
@@ -3037,7 +2798,7 @@ async function runXhsMutation(state, name, message, reply, queuedAt) {
       previous = result.error ? null : result;
       if (stable) current = result;
       return stable;
-    }, 5000, debuggerSession);
+    }, state.budget.remaining(5000), debuggerSession);
     if (ready !== "matched") throw new Error("XHS engagement control did not stabilize");
 
     let changed = false;
@@ -3046,17 +2807,18 @@ async function runXhsMutation(state, name, message, reply, queuedAt) {
     } else {
       if (!actionStatus.replayed) {
         trace.step("input_queue");
-        await runInteractionTask(interactionInputQueue, "focus", async () => {
+        await scheduler.input(async () => {
           trace.step("action");
-          checkInteractionDeadline(message);
-          const restore = await focusManagedInteractionWindow(session, tab, false, true);
+          state.budget.check();
+          const restore = await focusManagedInteractionWindow(session, tab, false, true, state.budget);
           try {
             const live = await readEngagementControl(
               tabId, readXhsEngagementControl, action, [noteId, true],
             );
             if (live.error) throw new Error(live.error);
             if (live.active === enabled) return;
-            await executeTrustedClick(debuggerSession.target, live.point, async (input) => {
+            state.budget.check();
+            await executeTrustedClick(debuggerSession.target, live.point, state.budget, async (input) => {
               if (input === "sent") actionStatus.input = input;
               await receipt.record(input);
               actionStatus.input = input;
@@ -3065,13 +2827,13 @@ async function runXhsMutation(state, name, message, reply, queuedAt) {
           } finally {
             await restoreInteractionWindowFocus(restore);
           }
-        });
+        }, state.budget);
       }
       trace.step("confirm");
       const observed = await observePage(async () => {
         const result = await readEngagementControl(tabId, readXhsEngagementControl, action, [noteId, false]);
         return !result.error && result.active === enabled;
-      }, 6000, debuggerSession);
+      }, state.budget.remaining(6000), debuggerSession);
       actionStatus.condition = observed === "matched" && actionStatus.input === "not_sent"
         ? "already_matched" : observed;
       if (observed !== "matched") {
@@ -3093,10 +2855,9 @@ async function runXhsMutation(state, name, message, reply, queuedAt) {
     });
   } finally {
     trace.step("cleanup");
-    if (debuggerSession && !debuggerSession.dialog) await closeInteractionDebugger(session);
-    if (temporary && tabId != null && (verified || (openTarget && actionStatus.input === "not_sent"))) {
-      await runInteractionTask(interactionRegistryQueue, "registry", () =>
-        closeManagedInteractionTab(session, { reason: "site_action_finished" }));
+    if (debuggerSession && !debuggerSession.dialog) await closeInteractionDebugger(session, debuggerSession);
+    if (temporary && tabId != null && (verified || (created && actionStatus.input === "not_sent"))) {
+      await tabs.close(session, { reason: "site_action_finished" });
     }
     trace.finish(tabId, verified ? "ok" : "error");
   }
@@ -3128,14 +2889,14 @@ async function runXhsSearch(state, args, reply) {
     // Install the response waiter before the search document issues its signed request.
     // A hidden tab receives the first page, but the feed virtualizer pauses while hidden.
     const tab = page > 1
-      ? await openXhsSearchWindow(state.port)
-      : await openBackgroundTab({ url: "about:blank" }, state.port);
+      ? await temporaryTabs.rendered({ width: 1280, height: 900 }, state)
+      : await openBackgroundTab({ url: "about:blank" }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS search tab");
     const search = createXhsSearch(page);
     pendingXhsSearches.set(tabId, search);
     await chrome.tabs.update(tabId, { url: url.toString() });
-    const data = await search.read(tabId, SITE_ACTION_TIMEOUT_MS);
+    const data = await search.read(tabId, state.budget.remaining(SITE_ACTION_TIMEOUT_MS), state.budget.signal);
     reply({ ok: true, data });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
@@ -3219,13 +2980,13 @@ async function runXhsUserNotes(state, args, reply) {
   try {
     const tab = await openBackgroundTab({
       url: userId ? "about:blank" : "https://www.xiaohongshu.com/explore",
-    }, state.port);
+    }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS profile tab");
 
     if (!userId) {
-      await waitForTabComplete(tabId);
-      const [{ result: currentUser } = {}] = await chrome.scripting.executeScript({
+      await waitForSiteTab(tabId, state.budget);
+      const [{ result: currentUser } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
         func: () => {
@@ -3241,7 +3002,7 @@ async function runXhsUserNotes(state, args, reply) {
             userId: String(info.userId || info.user_id || profileMatch?.[1] || ""),
           };
         },
-      });
+      }));
       if (!currentUser?.userId) {
         throw new Error("XHS logged-in account was not found in the current Chrome profile");
       }
@@ -3256,7 +3017,7 @@ async function runXhsUserNotes(state, args, reply) {
       throw new Error(`navigation blocked: ${approval.error || "URL policy"}`);
     }
 
-    const [{ result: profile } = {}] = await chrome.scripting.executeScript({
+    const [{ result: profile } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       args: [target.toString()],
@@ -3287,7 +3048,7 @@ async function runXhsUserNotes(state, args, reply) {
           return { error: String(error?.message || error) };
         }
       },
-    });
+    }));
     if (!profile || profile.error || !Array.isArray(profile.notes)) {
       throw new Error(
         profile?.error || "XHS profile SSR state did not contain a published-note list",
@@ -3297,7 +3058,7 @@ async function runXhsUserNotes(state, args, reply) {
     const pending = { responses: [], errors: [] };
     pendingXhsUserNotes.set(tabId, pending);
     await chrome.tabs.update(tabId, { url: target.toString() });
-    await waitForTabComplete(tabId);
+    await waitForSiteTab(tabId, state.budget);
 
     const pages = [
       {
@@ -3310,14 +3071,15 @@ async function runXhsUserNotes(state, args, reply) {
     let hasMore = profile.hasMore;
 
     while (pages.length < maxPages && hasMore) {
-      let nextPage = await waitForXhsUserNotesResponse(pending, cursor, 1500);
+      state.budget.check();
+      let nextPage = await waitForXhsUserNotesResponse(pending, cursor, state.budget.remaining(1500));
       if (!nextPage) {
-        await chrome.scripting.executeScript({
+        await state.budget.run("page script", () => chrome.scripting.executeScript({
           target: { tabId },
           world: "MAIN",
           func: () => window.scrollTo(0, document.documentElement.scrollHeight),
-        });
-        nextPage = await waitForXhsUserNotesResponse(pending, cursor, 8000);
+        }));
+        nextPage = await waitForXhsUserNotesResponse(pending, cursor, state.budget.remaining(8000));
       }
       if (!nextPage) break;
       pages.push(nextPage);
@@ -3362,15 +3124,17 @@ async function runXhsNote(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: target.toString() }, state.port);
+    const tab = await openBackgroundTab({ url: target.toString() }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS note tab");
-    await observePageCondition(tabId, { kind: "url_contains", value: target.pathname }, 5000, null);
-    const { url } = await chrome.tabs.get(tabId);
+    await observePageCondition(tabId, {
+      kind: "url_contains", value: target.pathname,
+    }, state.budget.remaining(5000), null, false, state.budget.signal);
+    const { url } = await state.budget.run("site tab lookup", () => chrome.tabs.get(tabId), 2000);
     if (!url || xhsNoteId(url) !== noteId) throw new Error("XHS redirected away from the requested note");
     const finalApproval = await requestUrlApproval(state, url);
     if (!finalApproval.allowed) throw new Error(finalApproval.error || "XHS note URL blocked");
-    reply({ ok: true, data: await readXhsNote(tabId, noteId, url, 5000) });
+    reply({ ok: true, data: await readXhsNote(tabId, noteId, url, state.budget.remaining(5000)) });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
   } finally {
@@ -3395,8 +3159,13 @@ async function dispatchDouyinFetch(state, message) {
   }
 }
 
-/** Return one visible Douyin post-level engagement control and its e2e state marker. */
-function readDouyinEngagementControl(action) {
+/** Validate the post in the same document that supplies the control state and click point. */
+function readDouyinEngagementControl(action, awemeId, requested = null) {
+  const path = location.pathname.replace(/\/$/, "");
+  if (location.origin !== "https://www.douyin.com"
+    || ![`/video/${awemeId}`, `/note/${awemeId}`].includes(path)) {
+    return { error: "Douyin engagement document changed" };
+  }
   const contract = action === "like"
     ? { selector: '[data-e2e="video-player-digg"]', inactive: "video-player-no-digged" }
     : action === "collect"
@@ -3410,14 +3179,6 @@ function readDouyinEngagementControl(action) {
     return rect.width > 0 && rect.height > 0;
   };
   const semanticCandidates = Array.from(document.querySelectorAll(contract.selector));
-  const stateControl = semanticCandidates.find((element) => {
-    const marker = String(element.getAttribute("data-e2e-state") || "");
-    return marker === contract.inactive
-      || (action === "like" ? /digged/.test(marker) : /collect/.test(marker));
-  });
-  if (!(stateControl instanceof HTMLElement)) {
-    return { error: `Douyin post-level ${action} state marker was not found` };
-  }
   const visibleSemantic = semanticCandidates.filter(isVisible);
   let control = visibleSemantic.find((element) => {
     const rect = element.getBoundingClientRect();
@@ -3442,24 +3203,27 @@ function readDouyinEngagementControl(action) {
   if (!(control instanceof HTMLElement)) {
     return { error: `Douyin post-level ${action} control was not found` };
   }
-  control.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-  const marker = String(stateControl.getAttribute("data-e2e-state") || "");
+  // Read the selected control's own state. Compact layouts can expose a separate semantic marker.
+  const stateControl = visibleSemantic.length ? control : semanticCandidates.find((element) =>
+    element.getAttribute("data-e2e-state"));
+  const marker = String(stateControl?.getAttribute("data-e2e-state") || "");
   const activeMarker = action === "like" ? /digged/.test(marker) : /collect/.test(marker);
   if (!marker || (marker !== contract.inactive && !activeMarker)) {
     return {
       error: `Douyin ${action} control exposed an unknown state marker: ${marker || "empty"}`,
     };
   }
+  const state = { action, active: marker !== contract.inactive, stateMarker: marker };
+  if (requested == null || state.active === requested) return state;
+
+  control.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
   const rect = control.getBoundingClientRect();
-  return {
-    action,
-    active: marker !== contract.inactive,
-    stateMarker: marker,
-    point: {
-      x: Math.max(1, Math.min(innerWidth - 1, Math.round(rect.left + rect.width / 2))),
-      y: Math.max(1, Math.min(innerHeight - 1, Math.round(rect.top + rect.height / 2))),
-    },
-  };
+  const x = Math.round((Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2);
+  const y = Math.round((Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2);
+  if (!control.contains(document.elementFromPoint(x, y))) {
+    return { error: `Douyin ${action} control is obscured or outside the viewport` };
+  }
+  return { ...state, point: { x, y } };
 }
 
 /** Dispatch one allowlisted Douyin account mutation through a dedicated namespace. */
@@ -3490,75 +3254,66 @@ async function runDouyinMutation(state, action, args, reply) {
   }
 
   let tabId = null;
-  let windowId = null;
-  let debugTarget = null;
   try {
-    ({ tabId, windowId } = await createEngagementWindow(
-      "https://www.douyin.com/",
-      "Douyin",
-    ));
-    await waitForTabComplete(tabId);
+    const tab = await temporaryTabs.rendered({
+      url: "https://www.douyin.com/", width: 1512, height: 900,
+    }, state);
+    tabId = tab.id;
+    await waitForSiteTab(tabId, state.budget);
     await chrome.tabs.update(tabId, { url: target.toString() });
-    await waitForTabComplete(tabId);
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    const before = await waitForStableEngagementControl(
-      tabId,
-      readDouyinEngagementControl,
-      action,
-      "Douyin",
-    );
-    if (before.active === enabled) {
-      reply({
-        ok: true,
-        data: {
-          platform: "douyin",
-          post_id: awemeId,
-          action,
-          requested_state: enabled,
-          active: before.active,
-          changed: false,
-          url: target.toString(),
-        },
-      });
-      return;
+    await waitForSiteTab(tabId, state.budget);
+    await state.budget.delay(1500);
+    const { budget } = state;
+    /** Every probe checks the requested post, including verification after the single click. */
+    const read = (requested = null) => budget.run("Douyin engagement control", () =>
+      readEngagementControl(tabId, readDouyinEngagementControl, action, [awemeId, requested]), 2000);
+    /** Validate ownership after queueing and again if hover causes a navigation or overlay. */
+    async function liveControl() {
+      const current = await budget.run("Douyin tab lookup", () => chrome.tabs.get(tabId), 2000);
+      if (current.windowId !== tab.windowId || current.pendingUrl) {
+        throw new Error("Douyin tab moved or started navigating");
+      }
+      const live = await read(enabled);
+      if (live.error) throw new Error(live.error);
+      budget.check();
+      return live;
     }
 
-    debugTarget = { tabId };
-    await chrome.debugger.attach(debugTarget, "1.3");
-    try {
-      await dispatchTrustedPointClick(debugTarget, before.point);
-    } finally {
-      await chrome.debugger.detach(debugTarget).catch(() => {});
-      debugTarget = null;
+    const before = await waitForStableEngagementControl(read, action, "Douyin", budget);
+    let changed = false;
+    if (before.active !== enabled) {
+      changed = await scheduler.input(async () => {
+        const debugTarget = { tabId };
+        await acquireDebugger(debugTarget, { timeout: budget.remaining(), signal: budget.signal });
+        try {
+          const live = await liveControl();
+          if (live.active === enabled) return false;
+          await dispatchTrustedPointerMove(debugTarget, live.point);
+          const hovered = await liveControl();
+          if (hovered.active === enabled) return false;
+          if (hovered.point.x !== live.point.x || hovered.point.y !== live.point.y) {
+            throw new Error("Douyin control moved on hover. No click was sent.");
+          }
+          await dispatchTrustedPointClick(debugTarget, hovered.point, budget);
+          return true;
+        } finally {
+          await releaseDebugger(debugTarget);
+        }
+      }, budget);
     }
-    const after = await waitForEngagementState(
-      tabId,
-      readDouyinEngagementControl,
-      action,
-      enabled,
-      "Douyin",
-    );
+    budget.check();
+    if (changed) await waitForEngagementState(read, action, enabled, "Douyin", budget);
     reply({
       ok: true,
       data: {
-        platform: "douyin",
-        post_id: awemeId,
-        action,
-        requested_state: enabled,
-        active: after.active,
-        changed: true,
-        url: target.toString(),
+        platform: "douyin", post_id: awemeId, action, requested_state: enabled,
+        active: enabled, changed, url: target.toString(),
       },
     });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
   } finally {
-    if (debugTarget) await chrome.debugger.detach(debugTarget).catch(() => {});
-    if (windowId != null) {
-      await chrome.windows.remove(windowId).catch(() => {});
-    } else if (tabId != null) {
-      await chrome.tabs.remove(tabId).catch(() => {});
-    }
+    await closeBackgroundTab(tabId);
   }
 }
 
@@ -3571,7 +3326,7 @@ function matchesDouyinRead(kind, url) {
 }
 
 /** Wait for one page-signed Douyin response while retaining useful timeout diagnostics. */
-function waitForDouyinRead(tabId, kind) {
+function waitForDouyinRead(tabId, kind, timeoutMs) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       const pending = pendingDouyinReads.get(tabId);
@@ -3584,7 +3339,7 @@ function waitForDouyinRead(tabId, kind) {
           }`,
         ),
       );
-    }, SITE_ACTION_TIMEOUT_MS);
+    }, timeoutMs);
     pendingDouyinReads.set(tabId, { kind, resolve, reject, timer, seenUrls: [] });
   });
 }
@@ -3627,11 +3382,11 @@ async function runDouyinNoteRead(state, target, awemeId, reply) {
   let tabId = null;
   try {
     // Note metadata is embedded in the document, so a completed target is sufficient.
-    const tab = await openBackgroundTab({ url: target.toString() }, state.port);
+    const tab = await openBackgroundTab({ url: target.toString() }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Douyin note tab");
-    await waitForTabComplete(tabId);
-    const [{ result } = {}] = await chrome.scripting.executeScript({
+    await waitForSiteTab(tabId, state.budget);
+    const [{ result } = {}] = await state.budget.run("page script", () => chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
       args: [awemeId],
@@ -3711,7 +3466,7 @@ async function runDouyinNoteRead(state, target, awemeId, reply) {
           return { error: `Douyin note serialization failed: ${error?.message || error}` };
         }
       },
-    });
+    }));
     if (!result || result.error) {
       throw new Error(result?.error || "Douyin note script returned no data");
     }
@@ -3734,13 +3489,13 @@ async function runDouyinObservedRead(state, target, kind, reply) {
   try {
     // Install the observer before the only site navigation. A homepage load can also
     // emit unrelated detail responses and must never win the race with this target.
-    const tab = await openBackgroundTab({ url: "about:blank" }, state.port);
+    const tab = await openBackgroundTab({ url: "about:blank" }, state);
     tabId = tab.id;
     if (tabId == null) throw new Error(`Chrome did not create a Douyin ${kind} tab`);
-    const [body] = await Promise.all([
-      waitForDouyinRead(tabId, kind),
+    const [body] = await state.budget.run("Douyin response", () => Promise.all([
+      waitForDouyinRead(tabId, kind, state.budget.remaining(SITE_ACTION_TIMEOUT_MS)),
       chrome.tabs.update(tabId, { url: target.toString() }),
-    ]);
+    ]));
     reply({ ok: true, data: { body } });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
@@ -3797,10 +3552,15 @@ async function connectAll() {
 
 chrome.alarms.create("browser-mcp-keepalive", { periodInMinutes: 1 });
 chrome.alarms.create(SWEEP_ALARM_NAME, { periodInMinutes: 1 });
+// Expired cursors can survive worker eviction. Reclaim them without waiting for the next alarm.
+void sweepCommentSessions();
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "browser-mcp-keepalive") connectAll();
-  else if (alarm.name === SWEEP_ALARM_NAME) void sweepCommentSessions();
-  else if (alarm.name.startsWith(ORPHAN_ALARM_PREFIX)) {
+  else if (alarm.name === SWEEP_ALARM_NAME) {
+    void sweepCommentSessions();
+    void debuggerManager.sweep();
+    void temporaryTabs.sweep();
+  } else if (alarm.name.startsWith(ORPHAN_ALARM_PREFIX)) {
     const port = Number(alarm.name.slice(ORPHAN_ALARM_PREFIX.length));
     if (Number.isInteger(port)) void reclaimOrphanedPort(port);
   }
@@ -3809,30 +3569,6 @@ chrome.runtime.onInstalled.addListener(connectAll);
 chrome.runtime.onStartup.addListener(connectAll);
 chrome.runtime.onMessage.addListener(handleObservedXhsResponse);
 chrome.runtime.onMessage.addListener(handleObservedDouyinResponse);
-chrome.debugger.onDetach.addListener((source) => {
-  for (const [session, debuggerSession] of interactionDebuggers.entries()) {
-    if (debuggerSession.target.tabId !== source.tabId) continue;
-    if (debuggerSession.listener) chrome.debugger.onEvent.removeListener(debuggerSession.listener);
-    interactionDebuggers.delete(session);
-  }
-});
-/** Forget Chrome-closed tabs even if the removal arrived during worker startup. */
-async function forgetRemovedInteractionTab(tabId) {
-  await interactionHydration;
-  for (const [session, managedTabId] of interactiveTabs) {
-    if (managedTabId !== tabId) continue;
-    await runInteractionTask(interactionRegistryQueue, "registry", async () => {
-      // A replacement may already have been registered under this name.
-      if (interactiveTabs.get(session) !== tabId) return;
-      logBrowserTab("removed", { kind: "interaction", session, tabId, reason: "chrome_removed" });
-      await deleteInteractionSession(session);
-      lastInteractionScreenshots.delete(session);
-      await forgetClickReceipts(tabId).catch(() => {});
-      await closeInteractionDebugger(session);
-    });
-  }
-}
-
 /** Count committed main-frame web navigations on explicitly traced tabs. */
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
   if (frameId === 0 && /^https?:\/\//i.test(url) && observedDocumentCommits.has(tabId)) {
@@ -3840,10 +3576,15 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
   }
 });
 
+/** Release the old window's binding without closing a tab the user moved elsewhere. */
+chrome.tabs.onDetached.addListener((tabId, { oldWindowId }) => {
+  void tabs.forget(tabId, oldWindowId);
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   observedDocumentCommits.delete(tabId);
-  forgetBackgroundTab(tabId);
+  void temporaryTabs.forget(tabId);
   void forgetCommentSessionByTab(tabId);
-  void forgetRemovedInteractionTab(tabId);
+  void tabs.forget(tabId);
 });
 void connectAll();

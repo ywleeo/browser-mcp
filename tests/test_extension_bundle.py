@@ -27,6 +27,7 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert (first.directory / "content_inject.js").is_file()
     assert (first.directory / "content_bridge.js").is_file()
     assert (first.directory / "douyin_content_inject.js").is_file()
+    assert (first.directory / "core/debugger_lifecycle.js").is_file()
     assert (first.directory / "douyin_comments.js").is_file()
     assert (first.directory / "douyin_content_bridge.js").is_file()
     assert (first.directory / "comment_collector.js").is_file()
@@ -35,7 +36,7 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert (first.directory / "interaction_confirmation.js").is_file()
     assert (first.directory / "xhs_comments.js").is_file()
     assert (first.directory / "xhs_search.js").is_file()
-    assert (first.directory / "background_tabs.js").is_file()
+    assert (first.directory / "core/tab_manager.js").is_file()
     assert first.build_id in (first.directory / "build-info.js").read_text(encoding="utf-8")
     assert pairing["base_port"] == 17_880
     assert pairing["pool_size"] == 10
@@ -46,10 +47,13 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert 'message.type === "browser.interact"' in background
     manifest = json.loads((first.directory / "manifest.json").read_text(encoding="utf-8"))
     assert "webNavigation" in manifest["permissions"]
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Page.captureScreenshot"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Page.captureScreenshot"' in background
     assert "captureBeyondViewport: false" in background
-    assert "chrome.windows.create" in background
-    assert "focused: false" in background
+    tabs = (first.directory / "core/tab_manager.js").read_text(encoding="utf-8")
+    assert (first.directory / "core/task_scheduler.js").is_file()
+    assert (first.directory / "core/operation_budget.js").is_file()
+    assert "browser.windows.create" in tabs
+    assert "focused: false" in tabs
     assert "chrome.tabs.update(tabId, { url, active: true })" not in background
     assert "chrome.tabs.update(tabId, { url })" in background
     assert "chrome.tabs.captureVisibleTab" not in background
@@ -61,11 +65,12 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "await dispatchTrustedPointerMove(debuggerTarget, clickPoint)" in click_implementation
     assert "await readInteractionHoverNode(debuggerTarget, clickPoint)" in click_implementation
     assert (
-        "await dispatchTrustedPointClick(debuggerTarget, clickPoint, false)" in click_implementation
+        "await dispatchTrustedPointClick(debuggerTarget, clickPoint, budget)"
+        in click_implementation
     )
     assert "DOM.resolveNode" not in click_implementation
     assert "querySelector" not in click_implementation
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "DOM.getNodeForLocation"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "DOM.getNodeForLocation"' in background
     assert "async function releaseBridgeDebuggersForPort" in background
     release_implementation = background.split("async function releaseBridgeDebuggersForPort", 1)[
         1
@@ -86,9 +91,7 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     press_implementation = background.split("async function executeTrustedPress", 1)[1].split(
         "/** Bring one referenced element into view", 1
     )[0]
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchKeyEvent"' in (
-        press_implementation
-    )
+    assert 'sendDebuggerCommand(debuggerTarget, "Input.dispatchKeyEvent"' in (press_implementation)
     assert "new KeyboardEvent" not in press_implementation
     assert "requestSubmit" not in press_implementation
     assert ".click()" not in press_implementation
@@ -101,16 +104,17 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "await resolveScrollPoint(tabId, args)" in scroll_implementation
     assert "async function readInteractionHoverNode" in background
     assert "async function captureVisualClickState" in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Page.getLayoutMetrics"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Page.getLayoutMetrics"' in background
     assert (
         'if (action !== "click" && action !== "dialog") '
-        "await removeForeignExtensionFrames(tabId);" in background
+        "await removeForeignExtensionFrames(tabId, state.budget);" in background
     )
     assert "async function focusManagedInteractionWindow" in background
     assert "chrome.windows.update(managedWindowId, { focused: true })" in background
     assert "async function restoreInteractionWindowFocus" in background
-    assert 'method === "Page.javascriptDialogOpening"' in background
-    assert 'method === "Page.javascriptDialogClosed"' in background
+    lifecycle = (first.directory / "core/debugger_lifecycle.js").read_text(encoding="utf-8")
+    assert 'method === "Page.javascriptDialogOpening"' in lifecycle
+    assert 'method === "Page.javascriptDialogClosed"' in lifecycle
     assert '"Page.handleJavaScriptDialog"' in background
     assert "async function executeNativeDialog" in background
     assert "function interactionDialogVisualState" in background
@@ -119,7 +123,8 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "targets: visual.clickTargets" in background
     assert "elements: visual.state.elements" in background
     assert (
-        "debuggerSession = await interactionDebuggerSession(state, session, tabId);" in background
+        "await interactionDebuggerSession(state, session, tabId, state.budget.deadline)"
+        in background
     )
     assert "async function executeInteractionFrames" in background
     assert "chrome.webNavigation.getAllFrames({ tabId })" in background
@@ -129,11 +134,11 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "async function removeForeignExtensionFrames" in background
     assert 'root.querySelectorAll("iframe[src],frame[src]")' in background
     assert "Child frames were skipped because a browser extension owns" in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Page.getFrameTree"' in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Page.createIsolatedWorld"' in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "DOM.describeNode"' in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Input.insertText"' in background
-    assert 'chrome.debugger.sendCommand(debuggerTarget, "Input.dispatchKeyEvent"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Page.getFrameTree"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Page.createIsolatedWorld"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "DOM.describeNode"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Input.insertText"' in background
+    assert 'sendDebuggerCommand(debuggerTarget, "Input.dispatchKeyEvent"' in background
     assert 'String(args.coordinate_space || "screenshot")' in background
     assert "const scaleDifference = Math.abs(scaleX - scaleY)" in background
     assert "createImageBitmap(blob)" in background
@@ -157,20 +162,19 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     # Read tabs go through one entry point so a bridge disconnect can close what an evicted
     # service worker left behind, instead of leaking read tabs into the user's tab strip.
     # Visual sessions may create tabs only in their dedicated managed window.
-    assert background.count("chrome.tabs.create(") == 1
-    assert 'chrome.tabs.create({ windowId, url: "about:blank", active: false })' in background
+    assert "chrome.tabs.create(" not in background
+    assert "chrome.windows.create(" not in background
+    assert 'browser.tabs.create({ windowId, url: "about:blank", active: false })' in tabs
     assert "openBackgroundTab(" in background
-    read_tabs = (first.directory / "background_tabs.js").read_text(encoding="utf-8")
-    assert "export async function openBackgroundTab" in read_tabs
-    assert "export async function closeBackgroundTabsForPort" in read_tabs
-    assert "chrome.windows.create" not in read_tabs
+    assert "export function createTemporaryTabs" in tabs
+    assert "void temporaryTabs.sweep()" in background
     # Several paired processes share one Chrome profile: one shutting down must close only its
     # own read tabs, never another client's in-flight read.
     assert "closeBackgroundTabsForPort(port)" in background
     # Chrome paints its debugging infobar in every window of the profile for as long as any
     # attachment is held, so ordinary reads must never attach: only the xhr capture may.
     assert 'const capturesXhr = extract === "xhr";' in background
-    assert 'openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state.port)' in background
+    assert 'openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state)' in background
     assert "if (!ui.clicked && adapter.scroll)" in collector
     assert "scroller.scrollTop = scroller.scrollHeight" not in xhs_comments
     xhs_note = (first.directory / "xhs_note.js").read_text(encoding="utf-8")
@@ -186,7 +190,7 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "async function runBilibiliVideo" in background
     assert "window.__playinfo__" in background
     assert 'message.type === "bridge.shutdown"' in background
-    assert "async function cleanupBridgeSessionsForPort" in background
+    assert "async function cleanupBridgeSessionsForPort" in tabs
     assert "if (state.socket !== socket) return;" in background
     assert 'message.type === "xhs.mutate"' in background
     assert 'message.type === "douyin.mutate"' in background
@@ -199,15 +203,15 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert 'data-e2e="video-share-icon-container"' in background
     assert "async function dispatchTrustedPointClick" in background
     assert "the click was not retried" in background
-    assert "Chrome did not create an isolated ${platform} engagement window" in background
+    assert "Chrome did not create an isolated tab" in tabs
     xhs_mutation = background.split("async function runXhsMutation", 1)[1].split(
         "/** Navigate the real XHS search UI", 1
     )[0]
     assert "await executeTrustedClick(debuggerSession.target, live.point" in xhs_mutation
     assert "await interactionTab(" in xhs_mutation
     assert "createEngagementWindow(" not in xhs_mutation
-    assert '"https://www.douyin.com/",\n      "Douyin"' in background
-    assert "async function createEngagementWindow" in background
+    assert 'url: "https://www.douyin.com/"' in background
+    assert "temporaryTabs.rendered(" in background
     assert "width: 1512" in background
     assert "height: 900" in background
     assert "function handleObservedDouyinResponse" in background

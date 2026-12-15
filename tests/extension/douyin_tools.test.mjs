@@ -1,5 +1,6 @@
 /** Verify one target navigation and deterministic cleanup for Douyin detail and search reads. */
 
+import { OperationBudget } from "../../extension/core/operation_budget.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -18,13 +19,13 @@ function fixture(failNavigation = false) {
   const pendingDouyinReads = new Map();
   const calls = [];
   const runtime = runInNewContext(`${reads}\n({runDouyinVideo, runDouyinSearch})`, {
-    pendingDouyinReads, URL, setTimeout, clearTimeout, SITE_ACTION_TIMEOUT_MS: 1000,
+    pendingDouyinReads, URL, setTimeout, clearTimeout, SITE_ACTION_TIMEOUT_MS: 1000, PAGE_LOAD_TIMEOUT_MS: 14_000,
     requestUrlApproval: async () => ({ allowed: true }),
     openBackgroundTab: async ({ url }) => {
       calls.push(["open", url]);
       return { id: 7 };
     },
-    waitForTabComplete: async (id) => calls.push(["complete", id]),
+    waitForSiteTab: async (id) => calls.push(["complete", id]),
     closeBackgroundTab: async (id) => calls.push(["close", id]),
     chrome: {
       scripting: { executeScript: async () => [{ result: { aweme_detail: { aweme_id: "123" } } }] },
@@ -50,7 +51,7 @@ for (const kind of ["search", "video"]) {
     const read = kind === "video" ? env.runDouyinVideo : env.runDouyinSearch;
     const path = kind === "video" ? "/video/123" : "/search/test";
     const replies = [];
-    await read({ port: 7 }, { keyword: "test", awemeId: "123" }, (reply) => replies.push(reply));
+    await read({ port: 7, budget: new OperationBudget() }, { keyword: "test", awemeId: "123" }, (reply) => replies.push(reply));
     assert.deepEqual(env.calls, [["open", "about:blank"], [kind, path], ["close", 7]]);
     assert.equal(replies.length, 1);
     assert.equal(replies[0].data.body, "fixture");
@@ -61,7 +62,7 @@ for (const kind of ["search", "video"]) {
 test("Douyin closes the tab and cancels the observer if navigation fails", async () => {
   const env = fixture(true);
   const replies = [];
-  await env.runDouyinSearch({ port: 7 }, { keyword: "test" }, (reply) => replies.push(reply));
+  await env.runDouyinSearch({ port: 7, budget: new OperationBudget() }, { keyword: "test" }, (reply) => replies.push(reply));
   assert.equal(replies.length, 1);
   assert.equal(replies[0].error, "navigation failed");
   assert.deepEqual(env.calls.at(-1), ["close", 7]);
@@ -72,7 +73,7 @@ test("Douyin image posts read the completed target document directly", async () 
   const env = fixture();
   const replies = [];
   await env.runDouyinVideo(
-    { port: 7 }, { pageKind: "note", awemeId: "123" }, (reply) => replies.push(reply),
+    { port: 7, budget: new OperationBudget() }, { pageKind: "note", awemeId: "123" }, (reply) => replies.push(reply),
   );
   assert.deepEqual(env.calls, [
     ["open", "https://www.douyin.com/note/123"], ["complete", 7], ["close", 7],

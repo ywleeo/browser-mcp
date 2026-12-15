@@ -1,9 +1,11 @@
 /** Own the lifecycle and input ordering of one bounded, resumable comment collection. */
 
+import { OperationBudget } from "./core/operation_budget.js";
+import { createIsolatedTab } from "./core/tab_manager.js";
 import { commentOverlayGuard } from "./comment_overlay.js";
 import {
   closeCommentSession, commentSessionHydration, createCommentSession, ensureDebuggerAttached,
-  findCommentSession, suspendCommentSession,
+  resumeCommentSession, suspendCommentSession,
 } from "./comment_sessions.js";
 import { observePage, observePageCondition } from "./interaction_confirmation.js";
 
@@ -25,14 +27,9 @@ export function recordCommentResponse(tabId, platform, message) {
 async function openSession(adapter, state, approve, deadline) {
   const approval = await approve(state, adapter.target.href, Math.max(1, deadline - Date.now()));
   if (!approval.allowed) throw new Error(`navigation blocked: ${approval.error || "URL policy"}`);
-  const win = await chrome.windows.create({ url: "about:blank", focused: false, type: "normal" });
-  const tabId = win.tabs?.[0]?.id;
-  if (tabId == null || win.id == null) {
-    if (win.id != null) await chrome.windows.remove(win.id).catch(() => {});
-    throw new Error("Chrome did not create an isolated comments window");
-  }
+  const { id: tabId, windowId } = await createIsolatedTab();
   return createCommentSession({
-    platform: adapter.platform, fingerprint: adapter.id, port: state.port, tabId, windowId: win.id,
+    platform: adapter.platform, fingerprint: adapter.id, port: state.port, tabId, windowId,
     progress: { rootComplete: false, expectedCount: null, ...adapter.progress },
     loop: {
       scrolls: 0, stableRounds: 0, previousHeight: -1, previousCount: -1,
@@ -85,20 +82,30 @@ function drainBatch(adapter, session, pending, pages, blocked) {
 /** Process one batch without navigating again or reissuing an unresolved expansion. */
 async function readBatch(adapter, session, pending, options) {
   const { tabId, progress, loop, seen } = session;
-  const { capture, deadline, expand, maxComments } = options;
+  const { capture, deadline, expand, maxComments, budget } = options;
+  const { signal } = budget;
+  signal?.throwIfAborted();
   const pages = [];
   const previousCount = seen.size;
   const ready = await observePageCondition(tabId, {
     kind: "selector_visible",
     value: adapter.ready + ', dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], iframe',
-  }, Math.max(0, deadline - Date.now()), null);
+  }, Math.max(0, deadline - Date.now()), null, false, signal);
   const readyAt = Date.now();
   const target = { tabId };
   let exhausted = ready !== "matched";
-  if (!exhausted && adapter.scroll) await ensureDebuggerAttached(target);
+  if (!exhausted && adapter.scroll) {
+    try {
+      await ensureDebuggerAttached(target, deadline, signal);
+      session.debuggerAttached = true;
+    } catch (error) {
+      if (error.name !== "TimeoutError" || Date.now() < deadline) throw error;
+      exhausted = true;
+    }
+  }
   const guard = commentOverlayGuard(session, {
-    expected: adapter.target, panel: adapter.panel, deadline, capture,
-    debuggerAttached: Boolean(adapter.scroll),
+    expected: adapter.target, panel: adapter.panel, deadline, capture, budget,
+    debuggerAttached: Boolean(session.debuggerAttached),
   });
   let blocked = !exhausted && await guard.check();
   let limited = false;
@@ -119,9 +126,10 @@ async function readBatch(adapter, session, pending, options) {
       break;
     }
 
-    const [frame] = await chrome.scripting.executeScript({
+    const [frame] = await budget.run("advance comment stream", () => chrome.scripting.executeScript({
       target, func: adapter.advance, args: [adapter.id, loop.scrollDirection, loop.attempted, expand],
-    });
+    }));
+    signal?.throwIfAborted();
     ui = frame?.result;
     if (!ui || ui.error) throw new Error(ui?.error || "Comment stream returned no state");
     loop.scrolls += 1;
@@ -135,7 +143,15 @@ async function readBatch(adapter, session, pending, options) {
       loop.attempted.push(...ui.keys);
     }
     const turned = turnAtBoundary(adapter, session, ui, expand);
-    if (!ui.clicked && adapter.scroll) await adapter.scroll(target, ui, loop);
+    if (!ui.clicked && adapter.scroll) {
+      try {
+        if (Date.now() < deadline) await adapter.scroll(target, ui, loop, deadline, signal);
+      } catch (error) {
+        // Keep earlier pages if the last wheel or its reconnect used the remaining budget.
+        if (error.name !== "TimeoutError" || Date.now() < deadline) throw error;
+      }
+      exhausted = Date.now() >= deadline;
+    }
 
     // Yield for painting and let actual responses end a scroll wait early. Give expansions
     // their full settle interval so a delayed overlay wins over an empty reply response.
@@ -146,7 +162,7 @@ async function readBatch(adapter, session, pending, options) {
     } else {
       await observePage(
         async () => Date.now() - started >= 350 && Boolean(pending.responses.length || pending.errors.length),
-        settleMs, null,
+        settleMs, null, false, signal,
       );
     }
     blocked = await guard.check();
@@ -156,7 +172,8 @@ async function readBatch(adapter, session, pending, options) {
 
   const complete = !blocked && !limited && (adapter.complete(session, expand, ui)
     || (progress.expectedCount > 0 && seen.size >= progress.expectedCount));
-  const suspended = !complete && !limited && (blocked || exhausted);
+  // A login or verification prompt needs the original tab even before the first response.
+  const suspended = !complete && !limited && (blocked || (exhausted && seen.size > 0));
   console.info("[browser-mcp-extension] comment batch", {
     platform: adapter.platform, resumed: options.resumed, readyMs: readyAt - options.start,
     elapsedMs: Date.now() - options.start, clicks, pages: pages.length, collected: seen.size,
@@ -175,24 +192,24 @@ async function readBatch(adapter, session, pending, options) {
 export async function collectComments(factory, state, args, reply, { approve, capture }) {
   const start = Date.now();
   const budget = Math.max(5000, Math.min(170000, Number(args.budgetMs) || DEFAULT_COMMENT_BUDGET_MS));
-  const deadline = start + budget;
+  const deadline = Math.min(start + budget, state.budget?.deadline ?? Infinity);
   const maxComments = Math.max(1, Math.min(5000, Number(args.maxComments) || 500));
   const cursor = String(args.sessionId || "").trim();
   let session;
   try {
     const adapter = factory(args, maxComments);
+    // Leave space after the collection deadline for final observations and partial results.
+    const request = state.budget ?? new OperationBudget(deadline + 5000);
     await commentSessionHydration;
+    request.check();
     if (cursor) {
-      const existing = findCommentSession(cursor, {
+      session = await resumeCommentSession(cursor, {
         platform: adapter.platform, fingerprint: adapter.id, port: state.port,
-      });
-      if (!existing) throw new Error("Comment session expired or belongs to another post or client");
-      if (existing.busy) throw new Error("Comment session is already collecting");
-      session = existing;
+      }, request);
     } else {
       session = await openSession(adapter, state, approve, deadline);
+      session.busy = true;
     }
-    session.busy = true;
     const { tabId } = session;
     // Worker restarts restore the cursor, but buffers and callbacks are process-local.
     session.release = () => buffers.delete(tabId);
@@ -200,10 +217,14 @@ export async function collectComments(factory, state, args, reply, { approve, ca
       platform: adapter.platform, response: adapter.response, responses: [], errors: [],
     };
     buffers.set(tabId, pending);
-    if (!cursor) await chrome.tabs.update(tabId, { url: adapter.target.href });
+    if (!cursor) {
+      await request.run("comment navigation", () => chrome.tabs.update(tabId, { url: adapter.target.href }));
+    }
     const data = await readBatch(adapter, session, pending, {
-      start, deadline, maxComments, capture, expand: args.expandReplies !== false, resumed: !!cursor,
+      start, deadline, maxComments, capture, budget: request,
+      expand: args.expandReplies !== false, resumed: !!cursor,
     });
+    request.signal?.throwIfAborted();
     if (data.session_id) await suspendCommentSession(session);
     else await closeCommentSession(session);
     reply({ ok: true, data });

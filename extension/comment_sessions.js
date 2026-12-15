@@ -4,10 +4,8 @@
 // their expanded replies take minutes, which is longer than an MCP client will wait for one tool
 // call. Running past the client's own timeout used to discard every comment already collected.
 //
-// So collection is budgeted instead. When a run's time budget expires the collector suspends its
-// session rather than failing: the background window, its scroll position, the debugger
-// attachment and the deduplication state all stay alive, the comments gathered so far are
-// returned, and the caller receives a session id that resumes exactly where the run stopped.
+// Keep scroll position and deduplication state for partial results or a blocking overlay.
+// Suspended sessions release their debugger. An empty timeout closes the tab immediately.
 //
 // Suspended sessions are a resource, so they expire. An idle session is closed by the sweep alarm
 // after SESSION_IDLE_TTL_MS, and mirrored into chrome.storage.session so that a service-worker
@@ -18,6 +16,10 @@
 // collection mid-run. A session recovered from an older storage format carries no port, so no
 // shutdown claims it — it is reclaimed by the idle sweep instead, which is the safe direction to
 // err in.
+
+import { boundedChrome } from "./core/operation_budget.js";
+import { lookupTab, removeOwnedTab } from "./core/tab_manager.js";
+import { acquireDebugger, releaseDebugger } from "./core/debugger_lifecycle.js";
 
 const SESSION_STATE_KEY = "browserMcpCommentSessions";
 const SESSION_IDLE_TTL_MS = 5 * 60 * 1000;
@@ -66,7 +68,7 @@ async function persistCommentSessions() {
     };
   }
   try {
-    await chrome.storage.session.set({ [SESSION_STATE_KEY]: state });
+    await boundedChrome(chrome.storage.session.set({ [SESSION_STATE_KEY]: state }), 2000, "save comment sessions");
   } catch (error) {
     console.warn("[browser-mcp-extension] failed to persist comment sessions", error);
   }
@@ -75,16 +77,21 @@ async function persistCommentSessions() {
 /** Recover sessions that outlived the service worker, dropping ones whose tab Chrome closed. */
 async function hydrateCommentSessions() {
   try {
-    const stored = (await chrome.storage.session.get(SESSION_STATE_KEY))[SESSION_STATE_KEY];
+    const stored = (await boundedChrome(chrome.storage.session.get(SESSION_STATE_KEY),
+      2000, "restore comment sessions"))[SESSION_STATE_KEY];
     if (!stored) return;
     let changed = false;
     for (const [id, entry] of Object.entries(stored)) {
       if (entry?.tabId == null) continue;
       try {
-        await chrome.tabs.get(entry.tabId);
-      } catch {
-        changed = true;
-        continue;
+        const tab = await lookupTab(chrome, entry.tabId);
+        if (!tab || tab.windowId !== entry.windowId) {
+          changed = true;
+          continue;
+        }
+      } catch (error) {
+        // A transient lookup failure does not establish that Chrome closed the tab.
+        console.warn("[browser-mcp-extension] deferred comment tab lookup", entry.tabId, error.message);
       }
       commentSessions.set(id, {
         id,
@@ -122,6 +129,32 @@ export function findCommentSession(sessionId, { platform, fingerprint, port }) {
   return session;
 }
 
+/** Reserve the cursor during lookup, transferring it to the collector only after validation.
+ * Failed probes leave the original expiry, buffered responses and deduplication state untouched. */
+export async function resumeCommentSession(id, identity, budget) {
+  const session = findCommentSession(id, identity);
+  if (!session) throw new Error("Comment session expired or belongs to another post or client");
+  if (session.busy) throw new Error("Comment session is already collecting");
+  session.busy = true;
+  try {
+    const tab = await lookupTab(chrome, session.tabId, budget);
+    if (findCommentSession(id, identity) !== session) {
+      throw new Error("Comment session expired during tab lookup");
+    }
+    if (!tab || tab.windowId !== session.windowId) {
+      // Forget the old binding without issuing a second lookup or removing a user-owned tab.
+      await forgetCommentSessionByTab(session.tabId);
+      throw new Error(tab ? "Comment tab moved to a different window" : "Comment tab closed");
+    }
+    budget.check();
+    return session;
+  } catch (error) {
+    session.busy = false;
+    if (findCommentSession(id, identity) !== session || budget.signal?.aborted) throw error;
+    throw new Error(`Could not check the comment tab. Retry with the same session_id. ${error.message}`);
+  }
+}
+
 /** Register one freshly opened collection window as a resumable session. */
 export async function createCommentSession({
   platform,
@@ -150,34 +183,47 @@ export async function createCommentSession({
     release: release || null,
   };
   commentSessions.set(session.id, session);
+  await persistCommentSessions();
   return session;
 }
 
 /** Keep one session's window and collector state alive for the next resuming call. */
 export async function suspendCommentSession(session) {
+  if (session.debuggerAttached) {
+    await releaseDebugger({ tabId: session.tabId });
+    session.debuggerAttached = false;
+  }
+  if (!commentSessions.has(session.id)) return;
   session.expiresAt = Date.now() + SESSION_IDLE_TTL_MS;
-  commentSessions.set(session.id, session);
   await persistCommentSessions();
 }
 
 /** Release one session's debugger, window and platform buffers for good. */
 export async function closeCommentSession(session) {
-  commentSessions.delete(session.id);
+  if (!commentSessions.delete(session.id)) return;
   try {
     session.release?.(session);
   } catch (error) {
     console.warn("[browser-mcp-extension] comment session release failed", error);
   }
-  if (session.tabId != null) {
-    await chrome.debugger.detach({ tabId: session.tabId }).catch(() => {});
+  // Chrome closes the window with its last tab. Never close other tabs the user added.
+  if (session.debuggerAttached) await releaseDebugger({ tabId: session.tabId });
+  try {
+    await removeOwnedTab(session.tabId, session.windowId);
+  } catch (error) {
+    // Keep only an expired cursor for the next sweep. Never replay collector callbacks.
+    console.warn("[browser-mcp-extension] retrying comment tab cleanup", session.tabId, error.message);
+    session.expiresAt = 0;
+    session.release = null;
+    session.debuggerAttached = false;
+    commentSessions.set(session.id, session);
   }
-  if (session.windowId != null) await chrome.windows.remove(session.windowId).catch(() => {});
-  else if (session.tabId != null) await chrome.tabs.remove(session.tabId).catch(() => {});
   await persistCommentSessions();
 }
 
 /** Close every session whose idle deadline passed without a resuming call. */
 export async function sweepCommentSessions() {
+  await commentSessionHydration;
   const now = Date.now();
   for (const session of [...commentSessions.values()]) {
     if (session.busy || session.expiresAt > now) continue;
@@ -186,8 +232,10 @@ export async function sweepCommentSessions() {
 }
 
 /** Drop the sessions one bridge port opened, used when that paired process announces shutdown. */
-export async function closeCommentSessionsForPort(port) {
+export async function closeCommentSessionsForPort(port, stillOrphaned = () => true) {
+  await commentSessionHydration;
   for (const session of [...commentSessions.values()]) {
+    if (!stillOrphaned()) return;
     if (session.port !== port) continue;
     await closeCommentSession(session);
   }
@@ -195,6 +243,7 @@ export async function closeCommentSessionsForPort(port) {
 
 /** Forget one session whose tab Chrome closed underneath us, without touching Chrome again. */
 export async function forgetCommentSessionByTab(tabId) {
+  await commentSessionHydration;
   for (const session of commentSessions.values()) {
     if (session.tabId !== tabId) continue;
     commentSessions.delete(session.id);
@@ -208,9 +257,9 @@ export async function forgetCommentSessionByTab(tabId) {
 }
 
 /** Attach the debugger unless this tab already carries our attachment from an earlier call. */
-export async function ensureDebuggerAttached(target) {
+export async function ensureDebuggerAttached(target, deadline, signal) {
   try {
-    await chrome.debugger.attach(target, "1.3");
+    await acquireDebugger(target, { timeout: deadline - Date.now(), signal });
   } catch (error) {
     if (!/already attached/i.test(String(error?.message || error))) throw error;
   }
