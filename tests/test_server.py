@@ -9,15 +9,137 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, ImageContent, TextContent
 
 from browser_mcp.application import BrowserService
-from browser_mcp.config import AppSettings
+from browser_mcp.bridge import BridgeRequestError
+from browser_mcp.config import AppSettings, parse_toolsets
 from browser_mcp.mcp.server import create_server
+from browser_mcp.models import BrowserActionStatus, BrowserFetchPayload, BrowserVisualResult
 from tests.helpers import FakeBridge, allow_public_url_policy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "tool", "payload", "identity"),
+    [
+        (
+            "https://x.com/alice/status/123",
+            "x_post",
+            {
+                "html": '<article data-testid="tweet"><a href="/alice/status/123">'
+                '<time datetime="2026-12-11">Dec 11</time></a>'
+                '<div data-testid="tweetText">Structured post</div></article>'
+            },
+            {"post_id": "123"},
+        ),
+        (
+            "https://www.xiaohongshu.com/explore/n1?xsec_token=fixture",
+            "xhs_note",
+            {
+                "html": "",
+                "site_data": {"note": {"noteDetailMap": {"n1": {"note": {"title": "Note"}}}}},
+            },
+            {"note_id": "n1"},
+        ),
+        (
+            "https://www.zhihu.com/question/123/answer/456",
+            "zhihu_content",
+            {
+                "html": '<script id="js-initialData">{"initialState":{"entities":'
+                '{"questions":{"123":{"title":"问题"}},'
+                '"answers":{"456":{"content":"<p>回答正文</p>"}}}}}</script>'
+            },
+            {"platform": "zhihu", "kind": "answer", "title": "问题"},
+        ),
+        (
+            "https://www.reddit.com/r/python/comments/abc123/topic/",
+            "reddit_post",
+            {
+                "html": '<shreddit-post id="t3_abc123" post-title="Title" '
+                'permalink="/r/python/comments/abc123/topic/">'
+                '<p slot="text-body">Body</p></shreddit-post>'
+                '<shreddit-comment thingid="t1_c1">'
+                '<p slot="comment">First comment</p></shreddit-comment>'
+            },
+            {"post_id": "abc123", "body": "Body"},
+        ),
+    ],
+)
+async def test_structured_browser_read_reuses_legacy_parsers_and_session(
+    tmp_path: Path, url: str, tool: str, payload: dict[str, object], identity: dict[str, str]
+) -> None:
+    """A core-only client can extract a post; the old name uses the same session and fields."""
+    settings = AppSettings(data_dir=tmp_path)
+    bridge = FakeBridge(
+        tmp_path / "extension", BrowserFetchPayload.model_validate({"final_url": url, **payload})
+    )
+    service = BrowserService(settings, bridge=bridge, url_policy=allow_public_url_policy())
+    core = create_server(AppSettings(data_dir=tmp_path, toolsets=frozenset({"core"})), service)
+    browser_result = cast(
+        CallToolResult,
+        await core.call_tool("browser_read", {"session": "post", "extract": "structured"}),
+    )
+    legacy = cast(
+        CallToolResult,
+        await create_server(settings, service).call_tool(tool, {"url": url, "session": "post"}),
+    )
+    assert tool not in {entry.name for entry in await core.list_tools()}
+    assert browser_result.structured_content is not None
+    rendered = json.loads(str(browser_result.structured_content["content"]))
+    assert legacy.structured_content is not None
+    if tool == "zhihu_content":
+        assert rendered == {
+            field: legacy.structured_content[field]
+            for field in ("platform", "kind", "url", "title", "content")
+        }
+        assert "回答正文" in rendered["content"]
+    else:
+        assert rendered == legacy.structured_content
+    assert all(rendered[key] == value for key, value in identity.items())
+    assert len(bridge.fetches) == 2
+    assert all(request.url is None and request.session == "post" for request in bridge.fetches)
+
+
+@pytest.mark.asyncio
+async def test_browser_click_preserves_receipt_when_no_screenshot_is_available(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The action receipt remains machine-readable when observation fails after input."""
+    settings = AppSettings(data_dir=tmp_path)
+    bridge = FakeBridge(tmp_path / "extension")
+    condition = {"kind": "text_visible", "value": "Order received"}
+
+    async def fail_observation(action: str, args: dict[str, object]) -> BrowserVisualResult:
+        """Simulate a screenshot failure after Chrome acknowledged the click."""
+        assert action == "click"
+        assert args["wait_for"] == condition
+        assert args["action_id"] == "submit-order"
+        raise BridgeRequestError(
+            "screenshot failed",
+            BrowserActionStatus(input="sent", condition="not_checked", action_id="submit-order"),
+        )
+
+    monkeypatch.setattr(bridge, "interact", fail_observation)
+    app = BrowserService(settings, bridge=bridge, url_policy=allow_public_url_policy())
+    result = cast(
+        CallToolResult,
+        await create_server(settings, app).call_tool(
+            "browser_click",
+            {"element_id": "e1", "action_id": "submit-order", "wait_for": condition},
+        ),
+    )
+    assert result.is_error
+    assert result.structured_content is not None
+    assert result.structured_content["action_status"] == {
+        "input": "sent",
+        "condition": "not_checked",
+        "replayed": False,
+        "action_id": "submit-order",
+    }
 
 
 @pytest.mark.asyncio
 async def test_server_exposes_completed_read_and_interaction_tools(tmp_path: Path) -> None:
     """The public tool surface should describe read and interaction risk accurately."""
-    settings = AppSettings(data_dir=tmp_path)
+    settings = AppSettings(data_dir=tmp_path, toolsets=parse_toolsets("legacy"))
     service = BrowserService(
         settings,
         bridge=FakeBridge(tmp_path / "extension"),
@@ -226,6 +348,33 @@ async def test_browser_read_returns_a_structured_snapshot_without_stopping_serve
     assert result.is_error is False
     assert result.structured_content is not None
     assert healthy.is_error is False
+
+
+@pytest.mark.asyncio
+async def test_browser_read_accepts_a_session_as_its_only_source(tmp_path: Path) -> None:
+    """The public tool reads the session and uses its current URL for immutable pagination."""
+    settings = AppSettings(data_dir=tmp_path)
+    bridge = FakeBridge(tmp_path / "extension")
+    service = BrowserService(settings, bridge=bridge, url_policy=allow_public_url_policy())
+    server = create_server(settings, service)
+
+    result = cast(
+        CallToolResult,
+        await server.call_tool("browser_read", {"session": "research", "extract": "text"}),
+    )
+    assert result.is_error is False
+    assert result.structured_content is not None
+    assert result.structured_content["url"] == bridge.payload.final_url
+    assert bridge.fetches[0].session == "research"
+    assert bridge.fetches[0].url is None
+    assert bridge.fetches[0].wait_ms == 0
+
+    for invalid in ({}, {"url": "https://example.com/", "session": "research"}):
+        with pytest.raises(ToolError, match="exactly one of url or session"):
+            await server.call_tool("browser_read", invalid)
+    with pytest.raises(ToolError, match="XHR capture requires a URL"):
+        await server.call_tool("browser_read", {"session": "research", "extract": "xhr"})
+    assert len(bridge.fetches) == 1
 
 
 @pytest.mark.asyncio

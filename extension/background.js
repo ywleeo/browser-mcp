@@ -10,7 +10,19 @@ import {
   forgetBackgroundTab,
   openBackgroundTab,
 } from "./background_tabs.js";
+import { collectComments, recordCommentResponse } from "./comment_collector.js";
+import { douyinComments } from "./douyin_comments.js";
+import { xhsComments } from "./xhs_comments.js";
 import { executeUpload } from "./interaction_upload.js";
+import { createXhsSearch, openXhsSearchWindow } from "./xhs_search.js";
+import { readXhsNote, xhsNoteId, xhsNoteUrl } from "./xhs_note.js";
+import {
+  clickReceipt,
+  forgetClickReceipts,
+  observePage,
+  observePageCondition,
+  validatePageCondition,
+} from "./interaction_confirmation.js";
 import {
   ZHIHU_FETCH_ATTEMPTS,
   ZHIHU_RETRY_BACKOFF_MS,
@@ -20,13 +32,7 @@ import {
 import {
   SWEEP_ALARM_NAME,
   closeCommentSessionsForPort,
-  closeCommentSession,
-  commentSessionHydration,
-  createCommentSession,
-  ensureDebuggerAttached,
-  findCommentSession,
   forgetCommentSessionByTab,
-  suspendCommentSession,
   sweepCommentSessions,
 } from "./comment_sessions.js";
 
@@ -47,18 +53,14 @@ const TEXT_LIMIT = 4_000_000;
 const XHR_BODY_LIMIT = 1_000_000;
 const XHR_TOTAL_LIMIT = 2_500_000;
 const SITE_ACTION_TIMEOUT_MS = 25000;
-// One comment-collection call runs at most this long before suspending into a resumable session.
-const DEFAULT_COMMENT_BUDGET_MS = 40000;
 const INTERACTION_TEXT_LIMIT = 12000;
 const INTERACTION_ELEMENT_LIMIT = 200;
 const EXTENSION_VERSION = chrome.runtime.getManifest().version;
 const sockets = new Map();
 const pendingUrlChecks = new Map();
 const pendingXhsSearches = new Map();
-const pendingXhsComments = new Map();
 const pendingXhsUserNotes = new Map();
 const pendingDouyinReads = new Map();
-const pendingDouyinComments = new Map();
 const interactiveTabs = new Map();
 const interactionWindows = new Map();
 const interactionQueues = new Map();
@@ -70,6 +72,13 @@ const INTERACTION_INPUT_TIMEOUT_MS = 20_000;
 let lastInteractionUse = 0;
 const interactionDebuggers = new Map();
 const lastInteractionScreenshots = new Map();
+const observedDocumentCommits = new Map();
+
+/** Report actual Chrome navigation activity for a bridge diagnostic session. */
+async function interactionDocumentTrace(tabId) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+  return { tabId, documentId: frame?.documentId ?? null, commits: observedDocumentCommits.get(tabId) };
+}
 
 // The MV3 service worker can be evicted (idle timeout, crash, chrome.runtime.reload() on
 // bundle upgrade) at any moment, wiping interactiveTabs/interactionWindows. The window Chrome
@@ -218,21 +227,14 @@ function sendJson(state, value) {
   }
 }
 
-/** Clamp one collection run's wall-clock budget requested by the Python adapter. */
-function commentBudgetMs(args) {
-  const requested = Number(args.budgetMs);
-  if (!Number.isFinite(requested) || requested <= 0) return DEFAULT_COMMENT_BUDGET_MS;
-  return Math.max(5000, Math.min(600000, Math.round(requested)));
-}
-
-/** Ask the Python URL policy to approve one top-level navigation or redirect. */
-function requestUrlApproval(state, url) {
+/** Ask the Python URL policy to approve one page URL or redirect. */
+function requestUrlApproval(state, url, timeoutMs = URL_CHECK_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const id = crypto.randomUUID();
     const timer = setTimeout(() => {
       pendingUrlChecks.delete(id);
       resolve({ allowed: false, error: "URL policy check timed out" });
-    }, URL_CHECK_TIMEOUT_MS);
+    }, timeoutMs);
     pendingUrlChecks.set(id, { state, timer, resolve });
     sendJson(state, { type: "browser.url_check", id, url });
   });
@@ -267,7 +269,7 @@ async function cleanupBridgeSessionsForPort(port) {
     for (const session of interactiveTabs.keys()) {
       if (!session.startsWith(`${port}:`)) continue;
       try {
-        await closeManagedInteractionTab(session);
+        await closeManagedInteractionTab(session, { reason: "bridge_cleanup" });
       } catch (error) {
         console.warn("[browser-mcp-extension] failed to reclaim session", session, error);
       }
@@ -364,9 +366,15 @@ function connectPort(port, config) {
     } else if (message.type === "browser.url_check.result") {
       resolveUrlApproval(state, message);
     } else if (message.type === "browser.fetch") {
-      void dispatchBrowserFetch(state, message);
+      if (message.args?.session != null) {
+        void scheduleBrowserSessionTask(state, message.args.session, (queuedAt) =>
+          dispatchBrowserFetch(state, message, queuedAt));
+      } else {
+        void dispatchBrowserFetch(state, message);
+      }
     } else if (message.type === "browser.interact") {
-      scheduleBrowserInteraction(state, message);
+      void scheduleBrowserSessionTask(state, message.tab_id, (queuedAt) =>
+        dispatchBrowserInteraction(state, message, queuedAt));
     } else if (message.type === "browser.tabs") {
       void dispatchBrowserTabs(state, message);
     } else if (message.type === "zhihu.fetch") {
@@ -414,13 +422,54 @@ async function runInteractionTask(queues, key, task) {
   }
 }
 
-/** Keep same-session actions ordered so they cannot race over a tab or debugger. */
-function scheduleBrowserInteraction(state, message) {
-  const session = `${state.port}:${String(message.tab_id || "default")}`;
+/** Log operation timings with the bridge request ID and tab ID, without page data. */
+function startBrowserOperation(state, message, operation, session, queuedAt) {
+  const durations = {};
+  let phase = "queue";
+  let startedAt = queuedAt;
+
+  /** Finish the current phase and begin timing the next phase. */
+  function step(next, now = performance.now()) {
+    durations[phase] = (durations[phase] || 0) + now - startedAt;
+    phase = next;
+    startedAt = now;
+  }
+
+  return {
+    step,
+    /** Record the outcome alongside completed phases, including on failure. */
+    finish(tabId, outcome) {
+      const now = performance.now();
+      step(null, now);
+      console.info("[browser-mcp-extension] browser operation", {
+        operation,
+        requestId: message.id,
+        port: state.port,
+        session,
+        tabId,
+        outcome,
+        total_ms: Math.round(now - queuedAt),
+        durations_ms: Object.fromEntries(
+          Object.entries(durations).map(([key, value]) => [key, Math.round(value)]),
+        ),
+      });
+    },
+  };
+}
+
+/** Log lifecycle transitions for temporary reads and managed interaction tabs. */
+function logBrowserTab(event, fields) {
+  console.info("[browser-mcp-extension] browser tab", { event, ...fields });
+}
+
+/** Keep same-session actions and reads ordered so they cannot race over a tab or debugger. */
+function scheduleBrowserSessionTask(state, name, task) {
+  const session = `${state.port}:${String(name || "default")}`;
   const socket = state.socket;
-  void runInteractionTask(interactionQueues, session, async () => {
+  const queuedAt = performance.now();
+  return runInteractionTask(interactionQueues, session, async () => {
     if (state.socket !== socket || socket?.readyState !== WebSocket.OPEN) return;
-    await dispatchBrowserInteraction(state, message);
+    await task(queuedAt);
   });
 }
 
@@ -460,47 +509,73 @@ function clipString(value, limit, label, warnings) {
   return text.slice(0, limit);
 }
 
-/** Execute one read-only fetch request in a fresh inactive Chrome tab. */
-async function dispatchBrowserFetch(state, message) {
+/** Extract a fresh URL or read the current document of an already queued session. */
+async function dispatchBrowserFetch(state, message, queuedAt = performance.now()) {
   const url = message.args?.url;
+  const sessionName = message.args?.session;
+  const readsSession = sessionName != null;
   const extract = typeof message.args?.extract === "string" ? message.args.extract : "readability";
   const waitMs = Number.isFinite(message.args?.wait_ms)
     ? Math.max(0, Math.min(30000, Number(message.args.wait_ms)))
-    : 800;
+    : (readsSession ? 0 : 800);
   const reply = (payload) =>
     sendJson(state, { type: "browser.fetch.result", id: message.id, ...payload });
-  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) {
+  if (readsSession && (typeof sessionName !== "string" || !/^[a-zA-Z0-9_-]{1,64}$/.test(sessionName)
+    || url != null)) {
+    reply({ ok: false, error: "browser.fetch accepts a session name or an absolute http(s) URL" });
+    return;
+  }
+  if (!readsSession && (typeof url !== "string" || !/^https?:\/\//i.test(url))) {
     reply({ ok: false, error: "browser.fetch requires an absolute http(s) URL" });
     return;
   }
-  if (!["readability", "text", "raw", "xhr"].includes(extract)) {
+  if (!["readability", "text", "raw", "xhr", "structured"].includes(extract)) {
     reply({ ok: false, error: `unsupported extract mode: ${extract}` });
     return;
   }
+  if (readsSession && extract === "xhr") {
+    reply({ ok: false, error: "XHR capture requires a URL so Chrome can listen before navigation" });
+    return;
+  }
 
+  const trace = startBrowserOperation(state, message, "read", sessionName ?? null, queuedAt);
+  const capturesXhr = extract === "xhr";
+  const structured = extract === "structured";
+  const requests = new Map();
+  const responses = new Map();
   let tabId = null;
+  let outcome = "error";
+  let approvedPageUrl = null;
   let debuggerTarget = null;
   let debuggerListener = null;
   try {
-    const approval = await requestUrlApproval(state, url);
-    if (!approval.allowed) {
-      throw new Error(approval.error || "navigation blocked by URL policy");
-    }
+    const condition = message.args?.wait_for == null ? null : validatePageCondition(message.args.wait_for);
+    if (readsSession) {
+      trace.step("resolve_tab");
+      checkInteractionDeadline(message);
+      const tab = await interactionTab(state, sessionName, "read", null, null, message);
+      tabId = tab.id;
+      if (interactionDebuggers.get(`${state.port}:${sessionName}`)?.dialog) {
+        throw new Error("Chrome-native dialog blocks session reads; use browser_dialog first");
+      }
+    } else {
+      trace.step("url_policy");
+      const approval = await requestUrlApproval(state, url);
+      if (!approval.allowed) throw new Error(approval.error || "navigation blocked by URL policy");
 
-    // Only `xhr` needs chrome.debugger — Network.getResponseBody has no extension-API
-    // equivalent — and it must be attached before the target URL is requested, so that mode
-    // alone pays for a blank tab plus a second navigation. Every other read navigates
-    // directly: attaching would raise Chrome's debugging infobar, and that infobar is global.
-    // It is drawn in every window of the profile, so no amount of window isolation hides it
-    // from the user's own tabs; the only way not to show it is not to attach.
-    const capturesXhr = extract === "xhr";
-    const tab = await openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state.port);
-    tabId = tab.id;
+      // XHR capture opens a blank tab so Network events can be enabled before navigation.
+      trace.step(capturesXhr ? "create_tab" : "create_tab_and_navigate");
+      const tab = await openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state.port);
+      tabId = tab.id;
+      if (tabId != null) {
+        logBrowserTab("created", { kind: "read", port: state.port, tabId });
+        if (!capturesXhr) logBrowserTab("navigation_started", { port: state.port, tabId });
+      }
+    }
     if (tabId == null) throw new Error("Chrome did not create a fetch tab");
 
-    const requests = new Map();
-    const responses = new Map();
     if (capturesXhr) {
+      trace.step("attach_debugger");
       debuggerTarget = { tabId };
       await chrome.debugger.attach(debuggerTarget, "1.3");
       await chrome.debugger.sendCommand(debuggerTarget, "Network.enable", {});
@@ -520,26 +595,82 @@ async function dispatchBrowserFetch(state, message) {
         }
       };
       chrome.debugger.onEvent.addListener(debuggerListener);
+      trace.step("navigate");
       await chrome.tabs.update(tabId, { url });
+      logBrowserTab("navigation_started", { port: state.port, tabId });
     }
 
+    trace.step("wait");
+    // A queued read only uses the time left in its original bridge request.
+    const deadline = Number.isFinite(message.deadline_ms) ? message.deadline_ms : Infinity;
+    const conditionDeadline = condition ? Date.now() + waitMs : Infinity;
     let loadTimedOut = false;
-    try {
-      await waitForTabComplete(tabId);
-    } catch (error) {
-      if (!String(error?.message || error).includes("tab load timeout")) throw error;
-      loadTimedOut = true;
+    let conditionTimedOut = false;
+    if (condition) {
+      const observed = await observePageCondition(
+        tabId, condition, Math.min(waitMs, deadline - Date.now()), null,
+      );
+      conditionTimedOut = observed !== "matched";
+    } else {
+      try {
+        checkInteractionDeadline(message);
+        await waitForTabComplete(tabId, Math.min(PAGE_LOAD_TIMEOUT_MS, deadline - Date.now()));
+      } catch (error) {
+        if (!String(error?.message || error).includes("tab load timeout")) throw error;
+        loadTimedOut = true;
+      }
     }
-    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const delay = condition || structured ? 0 : Math.min(waitMs, deadline - Date.now());
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    checkInteractionDeadline(message);
 
-    const htmlLimit = extract === "readability" || extract === "raw"
+    if (readsSession || structured) {
+      trace.step("url_policy");
+      const { url: currentUrl } = await chrome.tabs.get(tabId);
+      const approval = await requestUrlApproval(
+        state, String(currentUrl || ""), Math.min(URL_CHECK_TIMEOUT_MS, deadline - Date.now()),
+      );
+      if (!approval.allowed) throw new Error(approval.error || "current page blocked by URL policy");
+      approvedPageUrl = currentUrl;
+      checkInteractionDeadline(message);
+    }
+
+    trace.step("extract");
+    const noteId = structured ? xhsNoteId(approvedPageUrl) : null;
+    if (noteId) {
+      const siteData = await readXhsNote(
+        tabId, noteId, approvedPageUrl,
+        Math.max(0, Math.min(waitMs, Math.min(deadline, conditionDeadline) - Date.now())),
+      );
+      const warnings = conditionTimedOut ? ["Page condition timed out before extraction."] : [];
+      outcome = conditionTimedOut ? "partial" : "ok";
+      reply({ ok: true, data: {
+        final_url: approvedPageUrl, html: "", site_data: siteData, warnings, load_timed_out: loadTimedOut,
+        ...(message.args?.trace_document === true && readsSession
+          ? { document_trace: await interactionDocumentTrace(tabId) } : {}),
+      } });
+      return;
+    }
+    const readySelector = structured ? structuredPostSelector(approvedPageUrl) : null;
+    if (readySelector && !condition) {
+      const observed = await observePageCondition(tabId, {
+        kind: "selector_visible",
+        value: readySelector,
+      }, Math.max(0, Math.min(waitMs, deadline - Date.now())), null);
+      conditionTimedOut = observed !== "matched";
+    }
+    const htmlLimit = extract === "readability" || extract === "raw" || structured
       ? HTML_LARGE_LIMIT
       : HTML_SMALL_LIMIT;
     const [{ result } = {}] = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
-      args: [extract, htmlLimit, TEXT_LIMIT],
-      func: (mode, maxHtml, maxText) => {
+      args: [extract, htmlLimit, TEXT_LIMIT, approvedPageUrl],
+      func: (mode, maxHtml, maxText, expectedUrl) => {
+        // Discard a document that navigated between the policy check and script injection.
+        if (expectedUrl !== null && location.href !== expectedUrl) {
+          return { error: "session page changed during read; read the current session again" };
+        }
         const warnings = [];
         const clip = (value, limit, label) => {
           const text = typeof value === "string" ? value : "";
@@ -549,7 +680,7 @@ async function dispatchBrowserFetch(state, message) {
         };
         const output = {
           final_url: location.href,
-          html: mode === "readability" || mode === "raw"
+          html: mode === "readability" || mode === "raw" || mode === "structured"
             ? clip(document.documentElement?.outerHTML || "", maxHtml, "Rendered HTML")
             : (document.documentElement?.outerHTML || "").slice(0, maxHtml),
           load_timed_out: false,
@@ -561,27 +692,58 @@ async function dispatchBrowserFetch(state, message) {
         return output;
       },
     });
+    if (result?.error) throw new Error(result.error);
     if (!result || typeof result.html !== "string" || typeof result.final_url !== "string") {
       throw new Error("Chrome script returned no rendered document");
     }
     result.load_timed_out = loadTimedOut;
+    if (conditionTimedOut) result.warnings.push("Page condition timed out before extraction.");
     if (extract === "xhr") {
+      trace.step("collect_xhr");
       const capture = await collectXhrBodies(debuggerTarget, requests, responses);
       result.xhr = capture.entries;
       result.warnings.push(...capture.warnings);
+    }
+    outcome = loadTimedOut || conditionTimedOut ? "partial" : "ok";
+    if (message.args?.trace_document === true && readsSession) {
+      result.document_trace = await interactionDocumentTrace(tabId);
     }
     reply({ ok: true, data: result });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
   } finally {
+    trace.step("cleanup");
     if (debuggerListener) chrome.debugger.onEvent.removeListener(debuggerListener);
     if (debuggerTarget) {
       try {
         await chrome.debugger.detach(debuggerTarget);
       } catch {}
     }
-    await closeBackgroundTab(tabId);
+    if (!readsSession && await closeBackgroundTab(tabId)) {
+      logBrowserTab("closed", { kind: "read", port: state.port, tabId, reason: "read_finished" });
+    }
+    trace.finish(tabId, outcome);
   }
+}
+
+/** Wait for the requested rendered post; Zhihu's initial data arrives in the document itself. */
+function structuredPostSelector(url) {
+  const { hostname, pathname } = new URL(url);
+  if (["zhihu.com", "www.zhihu.com", "zhuanlan.zhihu.com"].includes(hostname)) return null;
+  if (["reddit.com", "www.reddit.com", "old.reddit.com"].includes(hostname)) {
+    const postId = /^\/(?:r\/[^/]+\/)?comments\/([a-z0-9]+)(?:\/|$)/i.exec(pathname)?.[1];
+    return postId ? `shreddit-post[id="t3_${postId.toLowerCase()}" i]` : null;
+  }
+  if (!/^(www\.)?(x|twitter)\.com$/.test(hostname)) {
+    throw new Error("structured reads support X, Xiaohongshu, Zhihu, and Reddit content URLs");
+  }
+  const statusPath = pathname.replace(/\/$/, "");
+  const timestamp = /^\/[A-Za-z0-9_]{1,15}\/status\/\d+$/.test(statusPath)
+    ? `article[data-testid="tweet"] a:is([href$="${statusPath}"], [href$="${statusPath}/"], `
+      + `[href*="${statusPath}?"], [href$="${statusPath}/history"], `
+      + `[href$="${statusPath}/history/"], [href*="${statusPath}/history?"]) time`
+    : 'article[data-testid="tweet"] a[href*="/status/"] time';
+  return `${timestamp}, [data-testid="loginButton"]`;
 }
 
 /** Collect bounded textual XHR/Fetch bodies after the page has settled. */
@@ -896,10 +1058,11 @@ function checkInteractionDeadline(message) {
 }
 
 /** Execute one visual action and always return the resulting screenshot and element map. */
-async function dispatchBrowserInteraction(state, message) {
+async function dispatchBrowserInteraction(state, message, queuedAt = performance.now()) {
   const action = String(message.action || "");
   const args = message.args || {};
-  const session = `${state.port}:${String(message.tab_id || "default")}`;
+  const sessionName = String(message.tab_id || "default");
+  const session = `${state.port}:${sessionName}`;
   const reply = (payload) =>
     sendJson(state, { type: "browser.interact.result", id: message.id, ...payload });
   if (!INTERACTION_ACTIONS.includes(action)) {
@@ -907,9 +1070,38 @@ async function dispatchBrowserInteraction(state, message) {
     return;
   }
 
+  const trace = startBrowserOperation(state, message, action, sessionName, queuedAt);
   const socket = state.socket;
+  let tabId = null;
+  let outcome = "error";
   let debuggerSession = null;
   let stage = "resolve tab";
+  let condition = null;
+  let receipt = null;
+  const actionStatus = {
+    input: "not_sent",
+    condition: "not_requested",
+    replayed: false,
+    action_id: action === "click" ? args.action_id ?? null : null,
+  };
+
+  /** Include delivery and confirmation separately, including when a dialog blocks the page. */
+  const reportActionStatus = (pageState) => {
+    if (action === "snapshot" && !condition) return;
+    pageState.action_status = { ...actionStatus };
+    const warnings = [];
+    if (actionStatus.condition === "timed_out") {
+      warnings.push("Page condition timed out. Continue observing with browser_snapshot and the same wait_for.");
+      if (actionStatus.input !== "not_sent") warnings.push("Do not repeat input.");
+    }
+    if (actionStatus.condition === "already_matched") {
+      warnings.push("The page condition was already true before the click. Click skipped.");
+    }
+    if (actionStatus.replayed) warnings.push("This click was already attempted. No new input was sent.");
+    if (warnings.length) pageState.warnings = [...warnings, ...(pageState.warnings || [])];
+  };
+
+  /** Report a native dialog without losing any input receipt from this request. */
   const replyOpenDialog = async (tabId, screenshotState, dialog) => {
     const visual = interactionDialogVisualState(
       await chrome.tabs.get(tabId),
@@ -918,25 +1110,45 @@ async function dispatchBrowserInteraction(state, message) {
     );
     // The session stored in interactionDebuggers must stay attached until the dialog closes.
     debuggerSession = null;
+    outcome = "dialog";
+    if (actionStatus.condition === "not_checked") actionStatus.condition = "interrupted";
+    reportActionStatus(visual.state);
     reply({
       ok: true,
       data: { state: visual.state, screenshot_data: visual.screenshot_data },
     });
   };
   try {
+    trace.step("resolve_tab");
     checkInteractionDeadline(message);
+    if (args.wait_for != null) {
+      condition = validatePageCondition(args.wait_for);
+      actionStatus.condition = "not_checked";
+    }
     if (action === "close_session") {
       const closed = await runInteractionTask(interactionRegistryQueue, "registry", async () => {
         await interactionHydration;
         checkInteractionDeadline(message);
-        return closeManagedInteractionTab(session, { requireOwned: true });
+        tabId = interactiveTabs.get(session) ?? null;
+        return closeManagedInteractionTab(session, { requireOwned: true, reason: "explicit_close" });
       });
+      outcome = "ok";
       reply({ ok: true, data: { session: String(message.tab_id || "default"), closed } });
       return;
     }
     const tab = await interactionTab(state, message.tab_id, action, args.url, args.keep_open, message);
-    const tabId = tab.id;
+    tabId = tab.id;
     if (tabId == null) throw new Error("interactive Chrome tab has no id");
+    if (action === "snapshot" && args.trace_document === true && !observedDocumentCommits.has(tabId)) {
+      observedDocumentCommits.set(tabId, 0);
+    }
+    if (action === "click" && (condition || args.action_id != null)) {
+      receipt = await clickReceipt(tabId, args, condition);
+      if (receipt?.previous) {
+        actionStatus.input = receipt.previous.input;
+        actionStatus.replayed = true;
+      }
+    }
     const pendingDebugger = interactionDebuggers.get(session) || null;
     if (pendingDebugger?.dialog && action !== "dialog") {
       stage = "report pending native dialog";
@@ -947,6 +1159,7 @@ async function dispatchBrowserInteraction(state, message) {
       );
       return;
     }
+    trace.step("prepare_page");
     const currentUrl = String(tab.url || "");
     if (
       currentUrl
@@ -966,7 +1179,7 @@ async function dispatchBrowserInteraction(state, message) {
     const screenshotState = lastInteractionScreenshots.get(session) || null;
     let refreshReason = null;
     let clickPoint = null;
-    if (action === "click") {
+    if (action === "click" && !actionStatus.replayed) {
       try {
         clickPoint = interactionClickPoint(args, screenshotState);
       } catch (error) {
@@ -991,10 +1204,26 @@ async function dispatchBrowserInteraction(state, message) {
     // navigations, CDP is required for trusted keyboard input and for resolving element
     // boxes inside cross-origin frames without violating the same-origin boundary.
     stage = "attach debugger";
+    trace.step("attach_debugger");
     debuggerSession = await interactionDebuggerSession(state, session, tabId);
     debuggerSession.policyFailure = null;
 
-    const trustedMouseInput = (action === "click" && !refreshReason)
+    let skipClick = actionStatus.replayed;
+    if (action === "click" && condition && !skipClick && !refreshReason) {
+      trace.step("check_condition_before_click");
+      const before = await observePageCondition(tabId, condition, 500, debuggerSession, true);
+      if (before === "matched") {
+        actionStatus.condition = "already_matched";
+        skipClick = true;
+      } else if (before === "interrupted" && debuggerSession.dialog) {
+        await replyOpenDialog(tabId, screenshotState, debuggerSession.dialog);
+        return;
+      } else if (before !== "not_matched") {
+        throw new Error("could not check the page condition before clicking; observe the page first");
+      }
+    }
+
+    const trustedMouseInput = (action === "click" && !refreshReason && !skipClick)
       || (action === "scroll" && !args.element_id);
     const forceFocus = message.focus_before_input === true && trustedMouseInput;
     const needsActiveTab = trustedMouseInput || ["dialog", "type", "press"].includes(action);
@@ -1005,6 +1234,7 @@ async function dispatchBrowserInteraction(state, message) {
       let inputExpired = false;
       let timer;
       try {
+        trace.step("action");
         if (state.socket !== socket) throw new Error("browser bridge disconnected during interaction");
         checkInteractionDeadline(message);
         if (needsActiveTab) {
@@ -1026,15 +1256,34 @@ async function dispatchBrowserInteraction(state, message) {
         if (action === "dialog") {
           stage = "handle native dialog";
           const handled = await executeNativeDialog(debuggerSession, args);
+          if (handled) actionStatus.input = "sent";
           if (!handled) refreshReason = "No Chrome-native dialog is open; visual state refreshed";
-        } else if (!refreshReason) {
+        } else if (!refreshReason && !skipClick) {
           stage = "execute action";
-          await executeInteractionAction(tabId, action, args, debuggerSession.target, clickPoint);
+          /** Persist an attempted click before mouse down and record acknowledgement after release. */
+          const recordClickInput = async (input) => {
+            if (input === "sent") actionStatus.input = "sent";
+            if (input === "unknown") checkInteractionDeadline(message);
+            await receipt?.record(input);
+            if (input === "unknown") {
+              checkInteractionDeadline(message);
+              if (inputExpired || state.socket !== socket) {
+                throw new Error("click input expired before dispatch");
+              }
+            }
+            actionStatus.input = input;
+          };
+          await executeInteractionAction(
+            tabId, action, args, debuggerSession.target, clickPoint, trace, recordClickInput,
+          );
+          if (action !== "snapshot") actionStatus.input = "sent";
         }
       } catch (error) {
         if (inputExpired) throw new Error("Chrome input timed out; verify the page before retrying");
-        if (stage !== "execute action" ||
-          (!debuggerSession.dialog && !isStaleInteractionReferenceError(error))) throw error;
+        if (stage !== "execute action" || (!debuggerSession.dialog
+          && (actionStatus.input !== "not_sent" || !isStaleInteractionReferenceError(error)))) {
+          throw error;
+        }
         if (!debuggerSession.dialog) {
           refreshReason = `${error?.message || error}; action skipped and visual state refreshed`;
           console.debug("[browser-mcp-extension] stale action state detected; refreshing", {
@@ -1051,15 +1300,30 @@ async function dispatchBrowserInteraction(state, message) {
       }
       if (inputExpired) throw new Error("Chrome input timed out; verify the page before retrying");
     };
-    if (needsActiveTab) await runInteractionTask(interactionInputQueue, "focus", applyAction);
-    else await applyAction();
-    if (!refreshReason) {
+    if (needsActiveTab) {
+      trace.step("input_queue");
+      await runInteractionTask(interactionInputQueue, "focus", applyAction);
+    } else {
+      await applyAction();
+    }
+    if (!refreshReason && actionStatus.condition !== "already_matched") {
       stage = "wait for page";
-      const settleResult = await settleInteractionTabOrDialog(
-        tabId,
-        boundedWait(args.wait_ms, action === "snapshot" ? 500 : 300),
-        debuggerSession,
-      );
+      trace.step("wait");
+      let settleResult;
+      const waitMs = boundedWait(args.wait_ms, action === "snapshot" ? 500 : 300);
+      if (condition) {
+        // Reserve part of the bridge budget for the resulting screenshot and response.
+        const remaining = Number.isFinite(message.deadline_ms)
+          ? Math.max(0, message.deadline_ms - Date.now() - 1000)
+          : waitMs;
+        const observed = await observePageCondition(
+          tabId, condition, Math.min(waitMs, remaining), debuggerSession,
+        );
+        actionStatus.condition = observed === "not_matched" ? "timed_out" : observed;
+        settleResult = observed === "interrupted" ? "dialog" : "settled";
+      } else {
+        settleResult = await settleInteractionTabOrDialog(tabId, waitMs, debuggerSession);
+      }
       if (settleResult === "dialog" && debuggerSession.dialog) {
         await replyOpenDialog(
           tabId,
@@ -1084,6 +1348,7 @@ async function dispatchBrowserInteraction(state, message) {
     }
 
     stage = "validate resulting page";
+    trace.step("url_policy");
     const latestTab = await chrome.tabs.get(tabId);
     const finalUrl = String(latestTab.url || "");
     const finalApproval = await requestUrlApproval(state, finalUrl);
@@ -1091,6 +1356,7 @@ async function dispatchBrowserInteraction(state, message) {
       throw new Error(`resulting page blocked: ${finalApproval.error || "URL policy"}`);
     }
     stage = "capture resulting state";
+    trace.step("screenshot");
     let screenshot;
     try {
       screenshot = await captureInteractionScreenshot(debuggerSession?.target || null);
@@ -1103,7 +1369,8 @@ async function dispatchBrowserInteraction(state, message) {
     }
     let visual;
     try {
-      visual = action === "click" && !refreshReason
+      trace.step("extract");
+      visual = action === "click" && !refreshReason && !skipClick
         ? await captureVisualClickState(
           tabId,
           screenshot,
@@ -1119,6 +1386,7 @@ async function dispatchBrowserInteraction(state, message) {
         visual.state.action = action;
         visual.state.warnings = [refreshReason, ...(visual.state.warnings || [])];
       }
+      reportActionStatus(visual.state);
     } catch (error) {
       if (debuggerSession?.dialog) {
         await replyOpenDialog(tabId, screenshotState, debuggerSession.dialog);
@@ -1126,6 +1394,7 @@ async function dispatchBrowserInteraction(state, message) {
       }
       throw new Error(`page-state capture: ${error?.message || error}`);
     }
+    trace.step("cleanup");
     if (debuggerSession) {
       await closeInteractionDebugger(session);
       debuggerSession = null;
@@ -1140,13 +1409,27 @@ async function dispatchBrowserInteraction(state, message) {
       screenshotData: screenshot.data,
       state: visual.state,
     });
+    outcome = refreshReason ? "refreshed" : actionStatus.condition === "timed_out" ? "timeout" : "ok";
     reply({
       ok: true,
-      data: { state: visual.state, screenshot_data: visual.screenshot_data },
+      data: {
+        state: visual.state,
+        screenshot_data: visual.screenshot_data,
+        ...(args.trace_document === true ? { document_trace: await interactionDocumentTrace(tabId) } : {}),
+      },
     });
   } catch (error) {
-    if (debuggerSession) await closeInteractionDebugger(session);
-    reply({ ok: false, error: `${action} failed during ${stage}: ${error?.message || error}` });
+    if (debuggerSession) {
+      trace.step("cleanup");
+      await closeInteractionDebugger(session);
+    }
+    reply({
+      ok: false,
+      error: `${action} failed during ${stage}: ${error?.message || error}`,
+      ...(action === "click" ? { action_status: actionStatus } : {}),
+    });
+  } finally {
+    trace.finish(tabId, outcome);
   }
 }
 
@@ -1397,6 +1680,7 @@ function interactionDialogVisualState(tab, screenshotState, dialog) {
   state.url = String(tab.url || state.url || "");
   state.title = String(tab.title || state.title || "");
   state.elements = [];
+  delete state.action_status;
   state.dialog = dialog;
   state.warnings = [
     "Chrome-native dialog blocks page input; use browser_dialog before another page action.",
@@ -1443,7 +1727,7 @@ async function attachInteractionDebugger(tabId) {
 }
 
 /** Close an allocated tab and clear its cached screenshot and debugger state. */
-async function closeManagedInteractionTab(session, { requireOwned = false } = {}) {
+async function closeManagedInteractionTab(session, { requireOwned = false, reason } = {}) {
   const tabId = interactiveTabs.get(session);
   if (tabId == null) return false;
   const windowId = interactionWindows.get(session);
@@ -1455,9 +1739,12 @@ async function closeManagedInteractionTab(session, { requireOwned = false } = {}
       const remaining = await chrome.tabs.get(tabId).catch(() => null);
       if (remaining) throw error;
     }
+    logBrowserTab("closed", { kind: "interaction", session, tabId, reason });
   }
   await deleteInteractionSession(session);
   lastInteractionScreenshots.delete(session);
+  observedDocumentCommits.delete(tabId);
+  await forgetClickReceipts(tabId).catch(() => {});
   await closeInteractionDebugger(session);
   return windowId != null;
 }
@@ -1481,7 +1768,9 @@ async function reserveInteractionTab(port) {
     const detail = ownSessions.length ? `; sessions in this connection: ${ownSessions.join(", ")}` : "";
     throw new Error(`no room in the shared window: managed sessions are kept open or busy${detail}`);
   }
-  for (const key of candidates.slice(0, needed)) await closeManagedInteractionTab(key);
+  for (const key of candidates.slice(0, needed)) {
+    await closeManagedInteractionTab(key, { reason: "capacity" });
+  }
 }
 
 /** Open an inactive tab in the profile's owned window, sharing it across bridge connections. */
@@ -1518,17 +1807,23 @@ async function interactionTab(state, requestedSession, action, requestedUrl, kee
       if (existing && /^https?:\/\//i.test(String(existing.url || ""))
         && (windowId === existing.windowId || windowId == null && !canOpen)) {
         await setInteractionSession(session, existingId, windowId, keepOpen);
+        logBrowserTab("reused", {
+          kind: "interaction", session, tabId: existingId, requestId: message.id,
+        });
         return existing;
       }
       if (existing && !canOpen) {
         throw new Error("managed tab is no longer on a public webpage or moved; reopen with browser_snapshot and url");
       }
-      await closeManagedInteractionTab(session);
+      await closeManagedInteractionTab(session, { reason: "replaced" });
     }
     if (canOpen) {
       await reserveInteractionTab(state.port);
       const tab = await openManagedInteractionTab();
       await setInteractionSession(session, tab.id, tab.windowId, keepOpen);
+      logBrowserTab("created", {
+        kind: "interaction", session, tabId: tab.id, requestId: message.id,
+      });
       return tab;
     }
     if (action !== "snapshot" || name !== "default") {
@@ -1540,25 +1835,30 @@ async function interactionTab(state, requestedSession, action, requestedUrl, kee
       throw new Error("no unmanaged public webpage is active; provide url to browser_snapshot");
     }
     await setInteractionSession(session, active.id, null, keepOpen);
+    logBrowserTab("borrowed", {
+      kind: "interaction", session, tabId: active.id, requestId: message.id,
+    });
     return active;
   });
 }
 
 /** Execute the requested action while the debugger navigation guard is attached. */
-async function executeInteractionAction(tabId, action, args, debuggerTarget, clickPoint) {
+async function executeInteractionAction(tabId, action, args, debuggerTarget, clickPoint, trace, recordClickInput) {
   if (action === "snapshot") {
     if (args.url != null) {
       const url = String(args.url);
       if (!/^https?:\/\//i.test(url)) throw new Error("browser_snapshot requires an http(s) URL");
       const current = await chrome.tabs.get(tabId);
       if (String(current.url || "") !== url) {
+        trace.step("navigate");
         await chrome.tabs.update(tabId, { url });
+        logBrowserTab("navigation_started", { tabId });
       }
     }
     return;
   }
   if (action === "click") {
-    await executeTrustedClick(debuggerTarget, clickPoint);
+    await executeTrustedClick(debuggerTarget, clickPoint, recordClickInput);
     return;
   }
   if (action === "scroll") {
@@ -1770,7 +2070,7 @@ async function interactionBackendBox(debuggerTarget, target) {
 }
 
 /** Send one trusted Chrome mouse click to a point captured in the latest screenshot. */
-async function executeTrustedClick(debuggerTarget, clickPoint) {
+async function executeTrustedClick(debuggerTarget, clickPoint, recordClickInput) {
   if (!debuggerTarget) throw new Error("trusted click requires an attached Chrome debugger");
   if (!clickPoint || !Number.isFinite(clickPoint.x) || !Number.isFinite(clickPoint.y)) {
     throw new Error("trusted click requires a point from the latest screenshot");
@@ -1782,14 +2082,24 @@ async function executeTrustedClick(debuggerTarget, clickPoint) {
     y: clickPoint.y,
     hoverBackendNodeId: hoverNode?.backendNodeId ?? null,
   });
+  await recordClickInput?.("unknown");
   await dispatchTrustedPointClick(debuggerTarget, clickPoint, false);
+  await recordClickInput?.("sent");
 }
 
 /** Read only the first topmost hover node at one screenshot-derived coordinate. */
 async function readInteractionHoverNode(debuggerTarget, point) {
+  // Mouse input uses viewport CSS pixels, but the DOM hit test uses document CSS pixels.
+  // Read the live viewport origin after pointer movement so scroll offsets stay current.
+  const { cssVisualViewport } = await chrome.debugger.sendCommand(
+    debuggerTarget, "Page.getLayoutMetrics", {},
+  );
+  if (!Number.isFinite(cssVisualViewport?.pageX) || !Number.isFinite(cssVisualViewport?.pageY)) {
+    throw new Error("Chrome returned no CSS visual viewport origin for click hit testing");
+  }
   const hit = await chrome.debugger.sendCommand(debuggerTarget, "DOM.getNodeForLocation", {
-    x: Math.round(point.x),
-    y: Math.round(point.y),
+    x: Math.round(cssVisualViewport.pageX + point.x),
+    y: Math.round(cssVisualViewport.pageY + point.y),
     includeUserAgentShadowDOM: true,
   });
   const hitBackendNodeId = Number(hit?.backendNodeId);
@@ -2522,11 +2832,11 @@ async function dispatchTrustedPointClick(debugTarget, point, movePointer = true)
 }
 
 /** Read one site control in the page's MAIN world and retain its marker diagnostics. */
-async function readEngagementControl(tabId, reader, action) {
+async function readEngagementControl(tabId, reader, action, extraArgs = []) {
   const [{ result } = {}] = await chrome.scripting.executeScript({
     target: { tabId },
     world: "MAIN",
-    args: [action],
+    args: [action, ...extraArgs],
     func: reader,
   });
   return result || { error: "engagement control script returned no data" };
@@ -2593,7 +2903,9 @@ async function dispatchXhsFetch(state, message) {
   } else if (message.action === "note") {
     await runXhsNote(state, message.args || {}, reply);
   } else if (message.action === "comments") {
-    await runXhsComments(state, message.args || {}, reply);
+    await collectComments(xhsComments, state, message.args || {}, reply, {
+      approve: requestUrlApproval, capture: captureInteractionScreenshot,
+    });
   } else if (message.action === "user_notes") {
     await runXhsUserNotes(state, message.args || {}, reply);
   } else {
@@ -2602,7 +2914,11 @@ async function dispatchXhsFetch(state, message) {
 }
 
 /** Return one visible XHS note-level engagement control and its semantic icon state. */
-function readXhsEngagementControl(action) {
+function readXhsEngagementControl(action, noteId, moveIntoView) {
+  if (!["xiaohongshu.com", "www.xiaohongshu.com"].includes(location.hostname)
+    || location.pathname.replace(/\/$/, "") !== `/explore/${noteId}`) {
+    return { error: "XHS engagement page changed" };
+  }
   const contract = action === "like"
     ? { selector: ".like-wrapper", inactive: "#like", active: "#liked" }
     : action === "collect"
@@ -2620,7 +2936,9 @@ function readXhsEngagementControl(action) {
   if (!(control instanceof HTMLElement)) {
     return { error: `XHS note-level ${action} control was not found` };
   }
-  control.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  if (moveIntoView) {
+    control.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+  }
   const iconUse = control.querySelector("svg use");
   const marker = iconUse?.getAttribute("href") || iconUse?.getAttribute("xlink:href") || "";
   if (marker !== contract.inactive && marker !== contract.active) {
@@ -2646,98 +2964,141 @@ async function dispatchXhsMutation(state, message) {
     reply({ ok: false, error: `unsupported xhs mutation: ${message.action}` });
     return;
   }
-  await runXhsMutation(state, message.action, message.args || {}, reply);
+  // A stable internal session lets a legacy retry observe an unresolved action in its original tab.
+  let name = message.args?.session;
+  if (!name) {
+    const key = JSON.stringify([message.args?.noteId, message.action, message.args?.enabled !== false]);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
+    const suffix = Array.from(new Uint8Array(digest).slice(0, 16), (byte) =>
+      byte.toString(16).padStart(2, "0")).join("");
+    name = `xhs-${suffix}`;
+  }
+  void scheduleBrowserSessionTask(state, name, (queuedAt) =>
+    runXhsMutation(state, name, message, reply, queuedAt));
 }
 
 /** Set one XHS engagement control to its requested state with at most one trusted click. */
-async function runXhsMutation(state, action, args, reply) {
+async function runXhsMutation(state, name, message, reply, queuedAt) {
+  const action = message.action;
+  const args = message.args || {};
   const noteId = String(args.noteId || "").trim();
   if (!noteId) {
     reply({ ok: false, error: "xhs noteId is required" });
     return;
   }
   const enabled = args.enabled !== false;
-  const xsecToken = String(args.xsecToken || "");
-  const xsecSource = String(args.xsecSource || "pc_search");
-  const target = new URL(`https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}`);
-  if (xsecToken) target.searchParams.set("xsec_token", xsecToken);
-  if (xsecSource) target.searchParams.set("xsec_source", xsecSource);
-  const approval = await requestUrlApproval(state, target.toString());
-  if (!approval.allowed) {
-    reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
-    return;
-  }
-
+  const target = xhsNoteUrl(noteId, args);
+  const temporary = !args.session;
+  const session = `${state.port}:${name}`;
+  const trace = startBrowserOperation(state, message, `xhs_${action}`, name, queuedAt);
+  const actionStatus = { input: "not_sent", condition: "not_checked", replayed: false };
+  const openTarget = temporary && !interactiveTabs.has(session);
+  let verified = false;
+  let debuggerSession = null;
   let tabId = null;
-  let windowId = null;
-  let debugTarget = null;
   try {
-    ({ tabId, windowId } = await createEngagementWindow(
-      "https://www.xiaohongshu.com/explore",
-      "XHS",
-    ));
-    await waitForTabComplete(tabId);
-    await chrome.tabs.update(tabId, { url: target.toString() });
-    await waitForTabComplete(tabId);
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    const before = await waitForStableEngagementControl(
-      tabId,
-      readXhsEngagementControl,
-      action,
-      "XHS",
-    );
-    if (before.active === enabled) {
-      reply({
-        ok: true,
-        data: {
-          platform: "xhs",
-          post_id: noteId,
-          action,
-          requested_state: enabled,
-          active: before.active,
-          changed: false,
-          url: target.toString(),
-        },
-      });
-      return;
-    }
+    trace.step("resolve_tab");
+    checkInteractionDeadline(message);
+    const targetUrl = target.toString();
+    const approval = await requestUrlApproval(state, targetUrl);
+    if (!approval.allowed) throw new Error(approval.error || "XHS note URL blocked");
 
-    debugTarget = { tabId };
-    await chrome.debugger.attach(debugTarget, "1.3");
-    try {
-      await dispatchTrustedPointClick(debugTarget, before.point);
-    } finally {
-      await chrome.debugger.detach(debugTarget).catch(() => {});
-      debugTarget = null;
-    }
-    const after = await waitForEngagementState(
-      tabId,
-      readXhsEngagementControl,
-      action,
-      enabled,
-      "XHS",
+    const tab = await interactionTab(
+      state, name, openTarget ? "snapshot" : "read", openTarget ? targetUrl : null, null, message,
     );
-    reply({
-      ok: true,
-      data: {
-        platform: "xhs",
-        post_id: noteId,
-        action,
-        requested_state: enabled,
-        active: after.active,
-        changed: true,
-        url: target.toString(),
-      },
-    });
-  } catch (error) {
-    reply({ ok: false, error: String(error?.message || error) });
-  } finally {
-    if (debugTarget) await chrome.debugger.detach(debugTarget).catch(() => {});
-    if (windowId != null) {
-      await chrome.windows.remove(windowId).catch(() => {});
-    } else if (tabId != null) {
-      await chrome.tabs.remove(tabId).catch(() => {});
+    tabId = tab.id;
+    debuggerSession = await interactionDebuggerSession(state, session, tabId);
+    if (debuggerSession.dialog) throw new Error("close the native dialog before observing XHS");
+    if (openTarget) {
+      trace.step("navigate");
+      await chrome.tabs.update(tabId, { url: targetUrl });
+      logBrowserTab("navigation_started", { tabId, session });
+      await waitForTabComplete(tabId);
     }
+    const { url } = await chrome.tabs.get(tabId);
+    if (!url || xhsNoteId(url) !== noteId) throw new Error("open the requested XHS note in this session first");
+    const pageApproval = await requestUrlApproval(state, url);
+    if (!pageApproval.allowed) throw new Error(pageApproval.error || "current XHS page blocked");
+
+    // Keep an unresolved desired-state click in the same tab from being sent a second time.
+    const receipt = await clickReceipt(tabId, { element_id: noteId }, {
+      kind: "selector_visible", value: `xhs:${action}:${enabled}`,
+    });
+    if (receipt.previous) {
+      actionStatus.input = receipt.previous.input;
+      actionStatus.replayed = true;
+    }
+    let current = null;
+    let previous = null;
+    trace.step("wait");
+    const ready = await observePage(async () => {
+      const result = await readEngagementControl(tabId, readXhsEngagementControl, action, [noteId, false]);
+      const stable = !result.error && previous?.stateMarker === result.stateMarker;
+      previous = result.error ? null : result;
+      if (stable) current = result;
+      return stable;
+    }, 5000, debuggerSession);
+    if (ready !== "matched") throw new Error("XHS engagement control did not stabilize");
+
+    let changed = false;
+    if (current.active === enabled) {
+      actionStatus.condition = actionStatus.replayed ? "matched" : "already_matched";
+    } else {
+      if (!actionStatus.replayed) {
+        trace.step("input_queue");
+        await runInteractionTask(interactionInputQueue, "focus", async () => {
+          trace.step("action");
+          checkInteractionDeadline(message);
+          const restore = await focusManagedInteractionWindow(session, tab, false, true);
+          try {
+            const live = await readEngagementControl(
+              tabId, readXhsEngagementControl, action, [noteId, true],
+            );
+            if (live.error) throw new Error(live.error);
+            if (live.active === enabled) return;
+            await executeTrustedClick(debuggerSession.target, live.point, async (input) => {
+              if (input === "sent") actionStatus.input = input;
+              await receipt.record(input);
+              actionStatus.input = input;
+            });
+            changed = true;
+          } finally {
+            await restoreInteractionWindowFocus(restore);
+          }
+        });
+      }
+      trace.step("confirm");
+      const observed = await observePage(async () => {
+        const result = await readEngagementControl(tabId, readXhsEngagementControl, action, [noteId, false]);
+        return !result.error && result.active === enabled;
+      }, 6000, debuggerSession);
+      actionStatus.condition = observed === "matched" && actionStatus.input === "not_sent"
+        ? "already_matched" : observed;
+      if (observed !== "matched") {
+        throw new Error("XHS state was not confirmed; observe the current note before retrying");
+      }
+    }
+    await receipt.clear();
+    verified = true;
+    reply({ ok: true, data: {
+      platform: "xhs", post_id: noteId, action, requested_state: enabled,
+      active: enabled, changed, url, action_status: actionStatus,
+    } });
+  } catch (error) {
+    const guidance = actionStatus.input !== "not_sent"
+      ? `; observe with browser_snapshot(session="${name}") before further input` : "";
+    const status = `input=${actionStatus.input}, condition=${actionStatus.condition}`;
+    reply({
+      ok: false, error: `${error?.message || error} (${status})${guidance}`, action_status: actionStatus,
+    });
+  } finally {
+    trace.step("cleanup");
+    if (debuggerSession && !debuggerSession.dialog) await closeInteractionDebugger(session);
+    if (temporary && tabId != null && (verified || (openTarget && actionStatus.input === "not_sent"))) {
+      await runInteractionTask(interactionRegistryQueue, "registry", () =>
+        closeManagedInteractionTab(session, { reason: "site_action_finished" }));
+    }
+    trace.finish(tabId, verified ? "ok" : "error");
   }
 }
 
@@ -2764,37 +3125,22 @@ async function runXhsSearch(state, args, reply) {
   }
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.xiaohongshu.com/explore" }, state.port);
+    // Install the response waiter before the search document issues its signed request.
+    // A hidden tab receives the first page, but the feed virtualizer pauses while hidden.
+    const tab = page > 1
+      ? await openXhsSearchWindow(state.port)
+      : await openBackgroundTab({ url: "about:blank" }, state.port);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS search tab");
-    await waitForTabComplete(tabId);
-    const responseBody = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const pending = pendingXhsSearches.get(tabId);
-        pendingXhsSearches.delete(tabId);
-        const seen = pending?.seenUrls?.slice(-20) || [];
-        reject(
-          new Error(
-            `timeout waiting for XHS signed search response; URLs seen: ${
-              seen.join(" | ") || "(none)"
-            }`,
-          ),
-        );
-      }, SITE_ACTION_TIMEOUT_MS);
-      pendingXhsSearches.set(tabId, { resolve, reject, timer, seenUrls: [] });
-    });
+    const search = createXhsSearch(page);
+    pendingXhsSearches.set(tabId, search);
     await chrome.tabs.update(tabId, { url: url.toString() });
-    const body = await responseBody;
-    const data = JSON.parse(body);
+    const data = await search.read(tabId, SITE_ACTION_TIMEOUT_MS);
     reply({ ok: true, data });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
   } finally {
-    const pending = tabId == null ? null : pendingXhsSearches.get(tabId);
-    if (pending) {
-      clearTimeout(pending.timer);
-      pendingXhsSearches.delete(tabId);
-    }
+    pendingXhsSearches.delete(tabId);
     await closeBackgroundTab(tabId);
   }
 }
@@ -2805,19 +3151,8 @@ function handleObservedXhsResponse(message, sender) {
   const tabId = sender?.tab?.id;
   const url = String(message.url || "");
   const pendingSearch = tabId == null ? null : pendingXhsSearches.get(tabId);
-  if (pendingSearch) {
-    pendingSearch.seenUrls.push(url);
-    if (/\/api\/sns\/web\/v[12]\/search\/notes(?:\?|$)/.test(url)) {
-      clearTimeout(pendingSearch.timer);
-      pendingXhsSearches.delete(tabId);
-      if (message.truncated === true) {
-        pendingSearch.reject(new Error("XHS signed search response exceeded the 4 MiB safety limit"));
-      } else if (Number(message.status) < 200 || Number(message.status) >= 300) {
-        pendingSearch.reject(new Error(`XHS signed search returned HTTP ${message.status || 0}`));
-      } else {
-        pendingSearch.resolve(String(message.body || ""));
-      }
-    }
+  if (pendingSearch && /\/api\/sns\/web\/v[12]\/search\/notes(?:\?|$)/.test(url)) {
+    pendingSearch.accept(message);
   }
 
   const pendingUserNotes = tabId == null ? null : pendingXhsUserNotes.get(tabId);
@@ -2834,291 +3169,8 @@ function handleObservedXhsResponse(message, sender) {
     }
   }
 
-  const pendingComments = tabId == null ? null : pendingXhsComments.get(tabId);
-  if (
-    pendingComments &&
-    /\/api\/sns\/web\/v[12]\/comment\/(?:page|sub\/page)(?:\?|$)/.test(url)
-  ) {
-    if (message.truncated === true) {
-      pendingComments.errors.push("XHS comment response exceeded the 4 MiB safety limit");
-    } else if (Number(message.status) < 200 || Number(message.status) >= 300) {
-      pendingComments.errors.push(`XHS comment request returned HTTP ${message.status || 0}`);
-    } else {
-      pendingComments.responses.push({ url, body: String(message.body || "") });
-    }
-  }
+  recordCommentResponse(tabId, "xhs", message);
   return false;
-}
-
-/** Add comment ids from one API record and its inline replies to the collected set. */
-function trackXhsCommentRecord(rawComment, seenIds) {
-  if (!rawComment || typeof rawComment !== "object") return;
-  const commentId = String(rawComment.id || rawComment.comment_id || "");
-  if (commentId) seenIds.add(commentId);
-  const replies = Array.isArray(rawComment.sub_comments)
-    ? rawComment.sub_comments
-    : Array.isArray(rawComment.subComments) ? rawComment.subComments : [];
-  for (const reply of replies) trackXhsCommentRecord(reply, seenIds);
-}
-
-/** Parse newly observed comment responses and retain their pagination metadata. */
-function drainXhsCommentResponses(pending, noteId, pages, seenIds, progress) {
-  while (pending.responses.length) {
-    const response = pending.responses.shift();
-    const responseUrl = new URL(response.url, "https://edith.xiaohongshu.com");
-    const responseNoteId = responseUrl.searchParams.get("note_id");
-    if (responseNoteId && responseNoteId !== noteId) continue;
-    const payload = JSON.parse(response.body);
-    const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
-    const comments = Array.isArray(data?.comments)
-      ? data.comments
-      : Array.isArray(data?.comment_list) ? data.comment_list : [];
-    const kind = /\/comment\/sub\/page(?:\?|$)/.test(responseUrl.pathname) ? "sub" : "root";
-    const rootCommentId = responseUrl.searchParams.get("root_comment_id") || "";
-    pages.push({
-      kind,
-      url: responseUrl.toString(),
-      root_comment_id: rootCommentId,
-      payload,
-    });
-    for (const comment of comments) trackXhsCommentRecord(comment, seenIds);
-    if (kind === "root") {
-      progress.sawRootPage = true;
-      const hasMore = data?.has_more ?? data?.hasMore;
-      if (typeof hasMore === "boolean") progress.rootComplete = !hasMore;
-    }
-  }
-}
-
-/** Collect XHS comments by scrolling the note stream instead of the page body. */
-async function runXhsComments(state, args, reply) {
-  const noteId = String(args.noteId || "").trim();
-  if (!noteId) {
-    reply({ ok: false, error: "xhs noteId is required" });
-    return;
-  }
-  const xsecToken = String(args.xsecToken || "");
-  const xsecSource = String(args.xsecSource || "pc_search");
-  const maxComments = Math.max(1, Math.min(5000, Number(args.maxComments) || 500));
-  const maxScrolls = Math.max(40, Math.min(220, Math.ceil(maxComments * 0.6)));
-  const deadline = Date.now() + commentBudgetMs(args);
-  const requestedSessionId = String(args.sessionId || "").trim();
-
-  await commentSessionHydration;
-  let session = requestedSessionId
-    ? findCommentSession(requestedSessionId, { platform: "xhs", fingerprint: noteId })
-    : null;
-  if (requestedSessionId && !session) {
-    reply({
-      ok: false,
-      error: `xhs comment session ${requestedSessionId} expired or belongs to another note; `
-        + "call again without a session id to restart collection",
-    });
-    return;
-  }
-
-  const pages = [];
-  const seenIds = session ? session.seen : new Set();
-  const progress = session ? session.progress : { sawRootPage: false, rootComplete: false };
-  const loop = session ? session.loop : {
-    expectedCount: null,
-    scrolls: 0,
-    stableRounds: 0,
-    previousHeight: -1,
-    previousCount: -1,
-    scrollDirection: 1,
-    sweepTurns: 0,
-  };
-  let tabId = session ? session.tabId : null;
-  let debugTarget = null;
-  let complete = false;
-  let limitReached = false;
-  let budgetExhausted = false;
-
-  try {
-    let pending;
-    if (session) {
-      pending = pendingXhsComments.get(tabId);
-      if (!pending) {
-        pending = { responses: [], errors: [] };
-        pendingXhsComments.set(tabId, pending);
-      }
-      debugTarget = { tabId };
-      await ensureDebuggerAttached(debugTarget);
-    } else {
-      const target = new URL(`https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}`);
-      if (xsecToken) target.searchParams.set("xsec_token", xsecToken);
-      if (xsecSource) target.searchParams.set("xsec_source", xsecSource);
-      const approval = await requestUrlApproval(state, target.toString());
-      if (!approval.allowed) {
-        reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
-        return;
-      }
-      const createdWindow = await chrome.windows.create({
-        url: "https://www.xiaohongshu.com/explore",
-        focused: false,
-        type: "normal",
-      });
-      const [tab] = createdWindow.tabs || [];
-      tabId = tab?.id ?? null;
-      if (tabId == null || createdWindow.id == null) {
-        if (createdWindow.id != null) await chrome.windows.remove(createdWindow.id).catch(() => {});
-        throw new Error("Chrome did not create an isolated XHS comments window");
-      }
-      // Own the window through the session from here on, so every later failure closes it once.
-      session = await createCommentSession({
-        platform: "xhs",
-        port: state.port,
-        fingerprint: noteId,
-        tabId,
-        windowId: createdWindow.id,
-        seen: seenIds,
-        progress,
-        loop,
-        release: (closed) => pendingXhsComments.delete(closed.tabId),
-      });
-      await waitForTabComplete(tabId);
-      pending = { responses: [], errors: [] };
-      pendingXhsComments.set(tabId, pending);
-      await chrome.tabs.update(tabId, { url: target.toString() });
-      await waitForTabComplete(tabId);
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      debugTarget = { tabId };
-      await ensureDebuggerAttached(debugTarget);
-    }
-
-    while (loop.scrolls < maxScrolls) {
-      if (Date.now() >= deadline) {
-        budgetExhausted = true;
-        break;
-      }
-      loop.scrolls += 1;
-      if (pending.errors.length) throw new Error(pending.errors.shift());
-      drainXhsCommentResponses(pending, noteId, pages, seenIds, progress);
-
-      const [{ result: ui } = {}] = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: "MAIN",
-        func: () => {
-          const scroller = document.querySelector(".note-scroller");
-          if (!(scroller instanceof HTMLElement)) {
-            return { error: "XHS .note-scroller comment stream was not found" };
-          }
-          const countMatch = scroller.textContent?.match(/共\s*(\d+)\s*条评论/);
-          const scrollerRect = scroller.getBoundingClientRect();
-          const expanders = Array.from(scroller.querySelectorAll(".show-more")).filter((element) => {
-            if (
-              !/展开.*回复/.test(element.textContent || "")
-              || !(element instanceof HTMLElement)
-              || element.offsetParent === null
-            ) return false;
-            const rect = element.getBoundingClientRect();
-            return rect.bottom >= scrollerRect.top && rect.top <= scrollerRect.bottom;
-          });
-          let clicked = 0;
-          for (const element of expanders.slice(0, 4)) {
-            element.click();
-            clicked += 1;
-          }
-          return {
-            expectedCount: countMatch ? Number(countMatch[1]) : null,
-            clicked,
-            wheelX: Math.round(scrollerRect.left + scrollerRect.width / 2),
-            wheelY: Math.round(scrollerRect.top + scrollerRect.height / 2),
-            clientHeight: scroller.clientHeight,
-            scrollHeight: scroller.scrollHeight,
-            atTop: scroller.scrollTop <= 4,
-            atBottom: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4,
-            endText: /(到底了|没有更多)/.test(scroller.textContent || ""),
-          };
-        },
-      });
-      if (!ui || ui.error) throw new Error(ui?.error || "XHS comment stream returned no state");
-      if (Number.isFinite(ui.expectedCount)) loop.expectedCount = Number(ui.expectedCount);
-
-      let directionChanged = false;
-      const needsReplySweep = loop.expectedCount != null
-        && seenIds.size < loop.expectedCount
-        && progress.rootComplete;
-      if (ui.clicked === 0 && needsReplySweep && loop.sweepTurns < 4) {
-        if (loop.scrollDirection > 0 && ui.atBottom) {
-          loop.scrollDirection = -1;
-          loop.sweepTurns += 1;
-          directionChanged = true;
-        } else if (loop.scrollDirection < 0 && ui.atTop) {
-          loop.scrollDirection = 1;
-          loop.sweepTurns += 1;
-          directionChanged = true;
-        }
-      }
-      if (ui.clicked === 0) {
-        const wheelDelta = Math.max(320, Math.floor(Number(ui.clientHeight || 0) * 0.75));
-        await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: Number(ui.wheelX),
-          y: Number(ui.wheelY),
-          deltaX: 0,
-          deltaY: wheelDelta * loop.scrollDirection,
-        });
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      if (pending.errors.length) throw new Error(pending.errors.shift());
-      drainXhsCommentResponses(pending, noteId, pages, seenIds, progress);
-
-      const unchanged = loop.previousCount === seenIds.size
-        && loop.previousHeight === ui.scrollHeight;
-      const atSweepBoundary = loop.scrollDirection > 0 ? ui.atBottom : ui.atTop;
-      loop.stableRounds = unchanged && ui.clicked === 0 && atSweepBoundary && !directionChanged
-        ? loop.stableRounds + 1
-        : 0;
-      loop.previousCount = seenIds.size;
-      loop.previousHeight = ui.scrollHeight;
-
-      const expectedReached = loop.expectedCount != null && seenIds.size >= loop.expectedCount;
-      const reachedNaturalEnd = loop.expectedCount != null
-        ? expectedReached
-        : progress.rootComplete || ui.endText;
-      if (seenIds.size >= maxComments && !expectedReached) {
-        limitReached = true;
-        break;
-      }
-      if (
-        loop.stableRounds >= 2
-        && ui.clicked === 0
-        && reachedNaturalEnd
-      ) {
-        complete = true;
-        break;
-      }
-      if (loop.stableRounds >= 10) break;
-    }
-
-    drainXhsCommentResponses(pending, noteId, pages, seenIds, progress);
-    if (loop.expectedCount != null && seenIds.size >= loop.expectedCount && !limitReached) {
-      complete = true;
-    }
-    // Only a budget stop is resumable: every other exit means this note has nothing left to give.
-    const suspended = budgetExhausted && !complete && !limitReached;
-    if (suspended) await suspendCommentSession(session);
-    else await closeCommentSession(session);
-    reply({
-      ok: true,
-      data: {
-        expected_count: loop.expectedCount,
-        complete,
-        limit_reached: limitReached,
-        budget_exhausted: budgetExhausted,
-        session_id: suspended ? session.id : null,
-        collected_total: seenIds.size,
-        scrolls: loop.scrolls,
-        pages,
-      },
-    });
-  } catch (error) {
-    if (session) await closeCommentSession(session);
-    reply({ ok: false, error: String(error?.message || error) });
-  }
 }
 
 /** Read a captured signed user-posted response for one requested cursor. */
@@ -3165,12 +3217,14 @@ async function runXhsUserNotes(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.xiaohongshu.com/explore" }, state.port);
+    const tab = await openBackgroundTab({
+      url: userId ? "about:blank" : "https://www.xiaohongshu.com/explore",
+    }, state.port);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS profile tab");
-    await waitForTabComplete(tabId);
 
     if (!userId) {
+      await waitForTabComplete(tabId);
       const [{ result: currentUser } = {}] = await chrome.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
@@ -3292,45 +3346,6 @@ async function runXhsUserNotes(state, args, reply) {
   }
 }
 
-/** Read one JSON-safe note snapshot from XHS's already evaluated runtime state. */
-function readXhsNoteRuntimeState(noteId) {
-  const detailMap = window.__INITIAL_STATE__?.note?.noteDetailMap;
-  const detail = detailMap instanceof Map ? detailMap.get(noteId) : detailMap?.[noteId];
-  const note = detail?.note;
-  if (!note || typeof note !== "object") {
-    return { error: "note was not found in the evaluated XHS runtime state" };
-  }
-  const selected = {
-    type: note.type,
-    title: note.title,
-    desc: note.desc,
-    time: note.time,
-    user: note.user,
-    interactInfo: note.interactInfo,
-    imageList: note.imageList,
-    video: note.video,
-  };
-  try {
-    const safeNote = JSON.parse(JSON.stringify(selected, (_key, value) => {
-      if (value instanceof Map) return Object.fromEntries(value);
-      if (value instanceof Set) return Array.from(value);
-      if (typeof value === "bigint") return String(value);
-      return value;
-    }));
-    return {
-      state: {
-        note: {
-          noteDetailMap: {
-            [noteId]: { note: safeNote },
-          },
-        },
-      },
-    };
-  } catch (error) {
-    return { error: `unable to serialize XHS note state: ${error?.message || error}` };
-  }
-}
-
 /** Navigate an authenticated XHS tab and read its evaluated note state. */
 async function runXhsNote(state, args, reply) {
   const noteId = String(args.noteId || "").trim();
@@ -3338,11 +3353,7 @@ async function runXhsNote(state, args, reply) {
     reply({ ok: false, error: "xhs noteId is required" });
     return;
   }
-  const xsecToken = String(args.xsecToken || "");
-  const xsecSource = String(args.xsecSource || "pc_search");
-  const target = new URL(`https://www.xiaohongshu.com/explore/${encodeURIComponent(noteId)}`);
-  if (xsecToken) target.searchParams.set("xsec_token", xsecToken);
-  if (xsecSource) target.searchParams.set("xsec_source", xsecSource);
+  const target = xhsNoteUrl(noteId, args);
   const approval = await requestUrlApproval(state, target.toString());
   if (!approval.allowed) {
     reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
@@ -3351,21 +3362,15 @@ async function runXhsNote(state, args, reply) {
 
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.xiaohongshu.com/explore" }, state.port);
+    const tab = await openBackgroundTab({ url: target.toString() }, state.port);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create an XHS note tab");
-    await waitForTabComplete(tabId);
-    await chrome.tabs.update(tabId, { url: target.toString() });
-    await waitForTabComplete(tabId);
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    const [{ result } = {}] = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      args: [noteId],
-      func: readXhsNoteRuntimeState,
-    });
-    if (!result || result.error) throw new Error(result?.error || "XHS note script returned no data");
-    reply({ ok: true, data: result.state });
+    await observePageCondition(tabId, { kind: "url_contains", value: target.pathname }, 5000, null);
+    const { url } = await chrome.tabs.get(tabId);
+    if (!url || xhsNoteId(url) !== noteId) throw new Error("XHS redirected away from the requested note");
+    const finalApproval = await requestUrlApproval(state, url);
+    if (!finalApproval.allowed) throw new Error(finalApproval.error || "XHS note URL blocked");
+    reply({ ok: true, data: await readXhsNote(tabId, noteId, url, 5000) });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
   } finally {
@@ -3382,7 +3387,9 @@ async function dispatchDouyinFetch(state, message) {
   } else if (message.action === "video") {
     await runDouyinVideo(state, message.args || {}, reply);
   } else if (message.action === "comments") {
-    await runDouyinComments(state, message.args || {}, reply);
+    await collectComments(douyinComments, state, message.args || {}, reply, {
+      approve: requestUrlApproval, capture: captureInteractionScreenshot,
+    });
   } else {
     reply({ ok: false, error: `unsupported douyin action: ${message.action}` });
   }
@@ -3619,13 +3626,11 @@ async function runDouyinNoteRead(state, target, awemeId, reply) {
   }
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.douyin.com/" }, state.port);
+    // Note metadata is embedded in the document, so a completed target is sufficient.
+    const tab = await openBackgroundTab({ url: target.toString() }, state.port);
     tabId = tab.id;
     if (tabId == null) throw new Error("Chrome did not create a Douyin note tab");
     await waitForTabComplete(tabId);
-    await chrome.tabs.update(tabId, { url: target.toString() });
-    await waitForTabComplete(tabId);
-    await new Promise((resolve) => setTimeout(resolve, 600));
     const [{ result } = {}] = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",
@@ -3727,13 +3732,15 @@ async function runDouyinObservedRead(state, target, kind, reply) {
   }
   let tabId = null;
   try {
-    const tab = await openBackgroundTab({ url: "https://www.douyin.com/" }, state.port);
+    // Install the observer before the only site navigation. A homepage load can also
+    // emit unrelated detail responses and must never win the race with this target.
+    const tab = await openBackgroundTab({ url: "about:blank" }, state.port);
     tabId = tab.id;
     if (tabId == null) throw new Error(`Chrome did not create a Douyin ${kind} tab`);
-    await waitForTabComplete(tabId);
-    const responseBody = waitForDouyinRead(tabId, kind);
-    await chrome.tabs.update(tabId, { url: target.toString() });
-    const body = await responseBody;
+    const [body] = await Promise.all([
+      waitForDouyinRead(tabId, kind),
+      chrome.tabs.update(tabId, { url: target.toString() }),
+    ]);
     reply({ ok: true, data: { body } });
   } catch (error) {
     reply({ ok: false, error: String(error?.message || error) });
@@ -3768,453 +3775,8 @@ function handleObservedDouyinResponse(message, sender) {
     }
   }
 
-  const pendingComments = tabId == null ? null : pendingDouyinComments.get(tabId);
-  if (
-    pendingComments
-    && /\/aweme\/v1\/web\/comment\/(?:list|list\/reply)\/(?:\?|$)/.test(url)
-  ) {
-    if (message.truncated === true) {
-      pendingComments.errors.push("Douyin comment response exceeded the 4 MiB safety limit");
-    } else if (Number(message.status) < 200 || Number(message.status) >= 300) {
-      pendingComments.errors.push(`Douyin comment request returned HTTP ${message.status || 0}`);
-    } else {
-      pendingComments.responses.push({ url, body: String(message.body || "") });
-    }
-  }
+  recordCommentResponse(tabId, "douyin", message);
   return false;
-}
-
-/** Keep only fields required by the public comment contract before bridge serialization. */
-function compactDouyinComment(rawComment) {
-  const comment = rawComment && typeof rawComment === "object" ? rawComment : {};
-  const user = comment.user && typeof comment.user === "object" ? comment.user : {};
-  const replies = Array.isArray(comment.reply_comment)
-    ? comment.reply_comment.map(compactDouyinComment)
-    : [];
-  return {
-    cid: String(comment.cid || comment.comment_id || ""),
-    reply_id: String(comment.reply_id || ""),
-    reply_comment_id: String(comment.reply_comment_id || ""),
-    reply_to_user_name: String(comment.reply_to_user_name || ""),
-    text: String(comment.text || ""),
-    create_time: Number(comment.create_time) || 0,
-    ip_label: String(comment.ip_label || ""),
-    digg_count: Number(comment.digg_count) || 0,
-    reply_comment_total: Number(comment.reply_comment_total) || 0,
-    user: {
-      uid: String(user.uid || ""),
-      nickname: String(user.nickname || ""),
-    },
-    reply_comment: replies,
-  };
-}
-
-/** Add one compact comment and its inline replies to the collector's id set. */
-function trackDouyinCommentRecord(rawComment, seenIds) {
-  if (!rawComment || typeof rawComment !== "object") return;
-  const commentId = String(rawComment.cid || rawComment.comment_id || "");
-  if (commentId) seenIds.add(commentId);
-  const replies = Array.isArray(rawComment.reply_comment) ? rawComment.reply_comment : [];
-  for (const reply of replies) trackDouyinCommentRecord(reply, seenIds);
-}
-
-/** Parse newly observed root and reply responses into bounded normalized pages. */
-function drainDouyinCommentResponses(pending, awemeId, pages, seenIds, progress) {
-  while (pending.responses.length) {
-    const response = pending.responses.shift();
-    const responseUrl = new URL(response.url, "https://www.douyin.com");
-    const responseAwemeId = responseUrl.searchParams.get("aweme_id");
-    if (responseAwemeId && responseAwemeId !== awemeId) continue;
-    const body = String(response.body || "").trim();
-    if (!body) continue;
-    let payload;
-    try {
-      payload = JSON.parse(body);
-    } catch (error) {
-      throw new Error(
-        `Douyin comment JSON parse failed (${body.length} chars, ${responseUrl.pathname}): ${
-          error?.message || error
-        }`,
-      );
-    }
-    const comments = Array.isArray(payload?.comments) ? payload.comments : [];
-    const compactComments = comments.map(compactDouyinComment);
-    const kind = /\/comment\/list\/reply\/(?:\?|$)/.test(responseUrl.pathname)
-      ? "reply"
-      : "root";
-    const rootCommentId = responseUrl.searchParams.get("comment_id") || "";
-    pages.push({
-      kind,
-      root_comment_id: rootCommentId,
-      payload: {
-        comments: compactComments,
-        total: Number.isFinite(Number(payload?.total)) ? Number(payload.total) : null,
-        cursor: Number(payload?.cursor) || 0,
-        has_more: payload?.has_more === true || payload?.has_more === 1,
-      },
-    });
-    for (const comment of compactComments) trackDouyinCommentRecord(comment, seenIds);
-    if (kind === "root") {
-      progress.sawRootPage = true;
-      for (const comment of compactComments) {
-        const commentId = String(comment.cid || "");
-        if (commentId && Number(comment.reply_comment_total) > 0) {
-          progress.replyRoots.add(commentId);
-        }
-      }
-      if (Number.isFinite(Number(payload?.total))) {
-        progress.expectedCount = Math.max(progress.expectedCount || 0, Number(payload.total));
-      }
-      if (payload?.has_more === false || payload?.has_more === 0) progress.rootComplete = true;
-    } else if (
-      rootCommentId
-      && (payload?.has_more === false || payload?.has_more === 0)
-    ) {
-      progress.completedReplyRoots.add(rootCommentId);
-    }
-  }
-}
-
-/** Return whether every discovered reply stream has reached its signed terminal page. */
-function douyinReplyStreamsComplete(progress) {
-  return Array.from(progress.replyRoots).every((rootId) => (
-    progress.completedReplyRoots.has(rootId)
-  ));
-}
-
-/** Click one reply expander with a trusted Chrome input event. */
-async function clickDouyinReplyExpander(debugTarget, point) {
-  try {
-    await dispatchTrustedPointClick(debugTarget, point);
-  } catch (firstError) {
-    if (!/not attached/i.test(String(firstError?.message || firstError))) throw firstError;
-    await chrome.debugger.attach(debugTarget, "1.3");
-    await dispatchTrustedPointClick(debugTarget, point);
-  }
-}
-
-/** Advance Douyin's scoped comment stream, using DOM scrolling only as a debugger fallback. */
-async function scrollDouyinCommentStream(tabId, debugTarget, ui, deltaY) {
-  const command = {
-    type: "mouseWheel",
-    x: Number(ui.wheelX),
-    y: Number(ui.wheelY),
-    deltaX: 0,
-    deltaY,
-  };
-  try {
-    await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", command);
-    return;
-  } catch (firstError) {
-    if (!/not attached/i.test(String(firstError?.message || firstError))) throw firstError;
-  }
-  try {
-    await chrome.debugger.attach(debugTarget, "1.3");
-    await chrome.debugger.sendCommand(debugTarget, "Input.dispatchMouseEvent", command);
-    return;
-  } catch {}
-
-  const [{ result } = {}] = await chrome.scripting.executeScript({
-    target: { tabId },
-    world: "MAIN",
-    args: [deltaY],
-    func: (delta) => {
-      const marker = document.querySelector('[data-scroll="comment"]');
-      if (!(marker instanceof HTMLElement)) return false;
-      let current = marker;
-      while (current instanceof HTMLElement && current !== document.body) {
-        const style = getComputedStyle(current);
-        if (
-          /(auto|scroll)/.test(style.overflowY)
-          && current.scrollHeight > current.clientHeight + 40
-        ) break;
-        current = current.parentElement;
-      }
-      const scroller = current instanceof HTMLElement && current !== document.body
-        ? current
-        : marker;
-      const before = scroller.scrollTop;
-      scroller.scrollBy({ top: delta, behavior: "instant" });
-      scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
-      return scroller.scrollTop !== before;
-    },
-  });
-  if (result !== true) throw new Error("Douyin comment stream could not be scrolled");
-}
-
-/** Collect Douyin comments by scrolling the actual rendered comment stream and expanding replies. */
-async function runDouyinComments(state, args, reply) {
-  const awemeId = String(args.awemeId || "").trim();
-  const pageKind = String(args.pageKind || "video") === "note" ? "note" : "video";
-  if (!/^\d+$/.test(awemeId)) {
-    reply({ ok: false, error: "douyin awemeId must contain digits only" });
-    return;
-  }
-  const maxComments = Math.max(1, Math.min(5000, Number(args.maxComments) || 500));
-  const maxScrolls = Math.max(80, Math.min(320, Math.ceil(maxComments * 0.75)));
-  const deadline = Date.now() + commentBudgetMs(args);
-  const requestedSessionId = String(args.sessionId || "").trim();
-
-  await commentSessionHydration;
-  let session = requestedSessionId
-    ? findCommentSession(requestedSessionId, { platform: "douyin", fingerprint: awemeId })
-    : null;
-  if (requestedSessionId && !session) {
-    reply({
-      ok: false,
-      error: `douyin comment session ${requestedSessionId} expired or belongs to another post; `
-        + "call again without a session id to restart collection",
-    });
-    return;
-  }
-
-  const pages = [];
-  const seenIds = session ? session.seen : new Set();
-  const progress = session ? session.progress : {
-    sawRootPage: false,
-    rootComplete: false,
-    expectedCount: null,
-    replyRoots: new Set(),
-    completedReplyRoots: new Set(),
-  };
-  const loop = session ? session.loop : {
-    scrolls: 0,
-    stableRounds: 0,
-    previousHeight: -1,
-    previousCount: -1,
-    scrollDirection: 1,
-    sweepTurns: 0,
-  };
-  let tabId = session ? session.tabId : null;
-  let debugTarget = null;
-  let complete = false;
-  let limitReached = false;
-  let budgetExhausted = false;
-
-  try {
-    let pending;
-    if (session) {
-      pending = pendingDouyinComments.get(tabId);
-      if (!pending) {
-        pending = { responses: [], errors: [] };
-        pendingDouyinComments.set(tabId, pending);
-      }
-      debugTarget = { tabId };
-      await ensureDebuggerAttached(debugTarget);
-    } else {
-      const target = new URL(`https://www.douyin.com/${pageKind}/${awemeId}`);
-      const approval = await requestUrlApproval(state, target.toString());
-      if (!approval.allowed) {
-        reply({ ok: false, error: `navigation blocked: ${approval.error || "URL policy"}` });
-        return;
-      }
-      const createdWindow = await chrome.windows.create({
-        url: "https://www.douyin.com/",
-        focused: false,
-        type: "normal",
-      });
-      const [tab] = createdWindow.tabs || [];
-      tabId = tab?.id ?? null;
-      if (tabId == null || createdWindow.id == null) {
-        if (createdWindow.id != null) await chrome.windows.remove(createdWindow.id).catch(() => {});
-        throw new Error("Chrome did not create an isolated Douyin comments window");
-      }
-      // Own the window through the session from here on, so every later failure closes it once.
-      session = await createCommentSession({
-        platform: "douyin",
-        port: state.port,
-        fingerprint: awemeId,
-        tabId,
-        windowId: createdWindow.id,
-        seen: seenIds,
-        progress,
-        loop,
-        release: (closed) => pendingDouyinComments.delete(closed.tabId),
-      });
-      await waitForTabComplete(tabId);
-      pending = { responses: [], errors: [] };
-      pendingDouyinComments.set(tabId, pending);
-      await chrome.tabs.update(tabId, { url: target.toString() });
-      await waitForTabComplete(tabId);
-      await new Promise((resolve) => setTimeout(resolve, 1200));
-      debugTarget = { tabId };
-      await ensureDebuggerAttached(debugTarget);
-    }
-
-    while (loop.scrolls < maxScrolls) {
-      if (Date.now() >= deadline) {
-        budgetExhausted = true;
-        break;
-      }
-      loop.scrolls += 1;
-      if (pending.errors.length) throw new Error(pending.errors.shift());
-      drainDouyinCommentResponses(pending, awemeId, pages, seenIds, progress);
-
-      const [{ result: ui } = {}] = await chrome.scripting.executeScript({
-        target: { tabId },
-        world: "MAIN",
-        func: () => {
-          const marker = document.querySelector('[data-scroll="comment"]');
-          const candidates = Array.from(document.querySelectorAll("div, main, section"))
-            .filter((element) => {
-              if (!(element instanceof HTMLElement) || element.offsetParent === null) return false;
-              const style = getComputedStyle(element);
-              return /(auto|scroll)/.test(style.overflowY)
-                && element.clientHeight >= 160
-                && element.scrollHeight > element.clientHeight + 40;
-            })
-            .map((element) => {
-              const text = element.textContent || "";
-              let score = 0;
-              if (text.includes("全部评论")) score += 200;
-              if (text.includes("留下你的精彩评论")) score += 100;
-              score += Math.min(50, (text.match(/回复/g) || []).length * 2);
-              return { element, score };
-            })
-            .sort((left, right) => right.score - left.score);
-          let scopedScroller = marker;
-          while (scopedScroller instanceof HTMLElement && scopedScroller !== document.body) {
-            const style = getComputedStyle(scopedScroller);
-            if (
-              /(auto|scroll)/.test(style.overflowY)
-              && scopedScroller.scrollHeight > scopedScroller.clientHeight + 40
-            ) break;
-            scopedScroller = scopedScroller.parentElement;
-          }
-          const best = candidates[0];
-          const scroller = scopedScroller instanceof HTMLElement && scopedScroller !== document.body
-            ? scopedScroller
-            : best?.score > 0 ? best.element : null;
-          if (!(scroller instanceof HTMLElement)) {
-            return { error: "Douyin rendered comment stream was not found" };
-          }
-          const scrollerRect = scroller.getBoundingClientRect();
-          const visibleLeft = Math.max(0, scrollerRect.left);
-          const visibleRight = Math.min(innerWidth, scrollerRect.right);
-          const visibleTop = Math.max(0, scrollerRect.top);
-          const visibleBottom = Math.min(innerHeight, scrollerRect.bottom);
-          const commentRegion = marker instanceof HTMLElement ? marker : scroller;
-          const expanders = Array.from(new Set(commentRegion.querySelectorAll(
-            ".comment-reply-expand-btn, button, [role='button']",
-          ))).filter((element) => {
-            const text = (element.textContent || "").trim();
-            if (
-              /收起/.test(text)
-              || !/(展开|更多)/.test(text)
-              || !(element instanceof HTMLElement)
-              || element.offsetParent === null
-            ) return false;
-            const rect = element.getBoundingClientRect();
-            return rect.bottom >= scrollerRect.top && rect.top <= scrollerRect.top + scrollerRect.height;
-          });
-          const expanderPoints = expanders.slice(0, 1).map((element) => {
-            const rect = element.getBoundingClientRect();
-            return {
-              x: Math.max(1, Math.min(innerWidth - 1, Math.round(rect.left + rect.width / 2))),
-              y: Math.max(1, Math.min(innerHeight - 1, Math.round(rect.top + rect.height / 2))),
-            };
-          });
-          return {
-            clicked: expanderPoints.length,
-            expanderPoints,
-            wheelX: Math.max(1, Math.round((visibleLeft + visibleRight) / 2)),
-            wheelY: Math.max(1, Math.round((visibleTop + visibleBottom) / 2)),
-            clientHeight: scroller.clientHeight,
-            scrollHeight: scroller.scrollHeight,
-            atTop: scroller.scrollTop <= 4,
-            atBottom: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4,
-            endText: /(暂时没有更多了|没有更多|到底了)/.test(scroller.textContent || ""),
-          };
-        },
-      });
-      if (!ui || ui.error) throw new Error(ui?.error || "Douyin comment stream returned no state");
-      for (const point of ui.expanderPoints || []) {
-        await clickDouyinReplyExpander(debugTarget, point);
-      }
-
-      let directionChanged = false;
-      const needsReplySweep = progress.rootComplete && !douyinReplyStreamsComplete(progress);
-      if (ui.clicked === 0 && needsReplySweep && loop.sweepTurns < 4) {
-        if (loop.scrollDirection > 0 && ui.atBottom) {
-          loop.scrollDirection = -1;
-          loop.sweepTurns += 1;
-          directionChanged = true;
-        } else if (loop.scrollDirection < 0 && ui.atTop) {
-          loop.scrollDirection = 1;
-          loop.sweepTurns += 1;
-          directionChanged = true;
-        }
-      }
-      if (ui.clicked === 0) {
-        const wheelDelta = Math.max(
-          320,
-          Math.min(500, Math.floor(Number(ui.clientHeight || 0) * 0.6)),
-        );
-        await scrollDouyinCommentStream(
-          tabId,
-          debugTarget,
-          ui,
-          wheelDelta * loop.scrollDirection,
-        );
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 750));
-      if (pending.errors.length) throw new Error(pending.errors.shift());
-      drainDouyinCommentResponses(pending, awemeId, pages, seenIds, progress);
-
-      const unchanged = loop.previousCount === seenIds.size
-        && loop.previousHeight === ui.scrollHeight;
-      const atBoundary = loop.scrollDirection > 0 ? ui.atBottom : ui.atTop;
-      loop.stableRounds = unchanged && ui.clicked === 0 && atBoundary && !directionChanged
-        ? loop.stableRounds + 1
-        : 0;
-      loop.previousCount = seenIds.size;
-      loop.previousHeight = ui.scrollHeight;
-
-      const expectedReached = progress.expectedCount != null
-        && seenIds.size >= progress.expectedCount;
-      const streamsComplete = progress.rootComplete && douyinReplyStreamsComplete(progress);
-      if (seenIds.size >= maxComments && !expectedReached) {
-        limitReached = true;
-        break;
-      }
-      if (loop.stableRounds >= 2 && (expectedReached || streamsComplete)) {
-        complete = true;
-        break;
-      }
-      if (
-        loop.stableRounds >= 10
-        || (ui.endText && progress.rootComplete && loop.stableRounds >= 2)
-      ) break;
-    }
-
-    drainDouyinCommentResponses(pending, awemeId, pages, seenIds, progress);
-    if (
-      progress.rootComplete
-      && douyinReplyStreamsComplete(progress)
-      && !limitReached
-    ) complete = true;
-    // Only a budget stop is resumable: every other exit means this post has nothing left to give.
-    const suspended = budgetExhausted && !complete && !limitReached;
-    if (suspended) await suspendCommentSession(session);
-    else await closeCommentSession(session);
-    reply({
-      ok: true,
-      data: {
-        complete,
-        limit_reached: limitReached,
-        budget_exhausted: budgetExhausted,
-        session_id: suspended ? session.id : null,
-        collected_total: seenIds.size,
-        expected_count: progress.expectedCount,
-        scrolls: loop.scrolls,
-        pages,
-      },
-    });
-  } catch (error) {
-    if (session) await closeCommentSession(session);
-    reply({ ok: false, error: String(error?.message || error) });
-  }
 }
 
 /** Reconcile live sockets with the latest generated pairing configuration. */
@@ -4262,14 +3824,24 @@ async function forgetRemovedInteractionTab(tabId) {
     await runInteractionTask(interactionRegistryQueue, "registry", async () => {
       // A replacement may already have been registered under this name.
       if (interactiveTabs.get(session) !== tabId) return;
+      logBrowserTab("removed", { kind: "interaction", session, tabId, reason: "chrome_removed" });
       await deleteInteractionSession(session);
       lastInteractionScreenshots.delete(session);
+      await forgetClickReceipts(tabId).catch(() => {});
       await closeInteractionDebugger(session);
     });
   }
 }
 
+/** Count committed main-frame web navigations on explicitly traced tabs. */
+chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url }) => {
+  if (frameId === 0 && /^https?:\/\//i.test(url) && observedDocumentCommits.has(tabId)) {
+    observedDocumentCommits.set(tabId, observedDocumentCommits.get(tabId) + 1);
+  }
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
+  observedDocumentCommits.delete(tabId);
   forgetBackgroundTab(tabId);
   void forgetCommentSessionByTab(tabId);
   void forgetRemovedInteractionTab(tabId);

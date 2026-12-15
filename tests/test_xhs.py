@@ -324,3 +324,19 @@ def test_shape_xhs_comments_keeps_resume_ticket_for_a_budget_stop() -> None:
     assert result.total == 185
     assert result.fetched == 1
     assert result.collected_total == 61
+
+
+def test_search_filters_suggestion_cards_and_deduplicates_ids() -> None:
+    """Keep pagination indices contiguous even when the feed mixes notes and suggestions."""
+    raw = {
+        "data": {
+            "items": [
+                {"id": "hint", "model_type": "hot_query"},
+                {"id": "a", "note_card": {"display_title": "A"}},
+                {"id": "a", "note_card": {"display_title": "A"}},
+                {"id": "b", "note_card": {"display_title": "B"}},
+            ]
+        }
+    }
+    result = shape_xhs_search(raw, XhsSearchRequest(keyword="test", page=2))
+    assert [(item.index, item.note_id) for item in result.items] == [(21, "a"), (22, "b")]

@@ -52,6 +52,19 @@ def test_x_post_selects_requested_status() -> None:
     assert result.text == "Hello world"
 
 
+def test_x_post_uses_the_canonical_status_when_an_edited_timestamp_links_to_history() -> None:
+    """The edited post's timestamp points to its history even on the canonical detail page."""
+    html = X_HTML.replace(
+        'href="/alice/status/123"', 'href="https://x.com/alice/status/123/history?ref=detail"'
+    )
+    result = parse_x_post(html, parse_x_post_url("https://x.com/alice/status/123"))
+
+    assert result.url == "https://x.com/alice/status/123"
+    assert result.post_id == "123"
+    assert result.published_at == "2026-08-12T01:02:03Z"
+    assert result.text == "Hello world"
+
+
 @pytest.mark.parametrize(
     "url",
     [

@@ -45,12 +45,190 @@ def _bilibili_duration_seconds(value: object) -> int:
     return sum(part * 60**power for power, part in enumerate(reversed(parts)))
 
 
+async def _compare_site_post(
+    client: ClientSession,
+    url: object,
+    legacy_tool: str,
+    identity_key: str,
+    *,
+    split_document: bool = False,
+) -> None:
+    """Compare generic and legacy reads of a post in one logged-in tab."""
+    if not isinstance(url, str) or not url:
+        raise RuntimeError(f"{legacy_tool} search result did not contain a usable URL")
+    name = f"smoke-{legacy_tool.replace('_', '-')}"
+    opened = await client.call_tool("browser_snapshot", {"url": url, "session": name})
+    if opened.is_error:
+        raise RuntimeError(f"{legacy_tool} fixture could not be opened")
+    try:
+        result = await client.call_tool(
+            "browser_read",
+            {
+                "session": name,
+                "extract": "structured",
+                "max_chars": 700 if split_document else 24000,
+            },
+        )
+        legacy_args: dict[str, Any] = {"url": url, "session": name}
+        if split_document:
+            legacy_args["max_chars"] = 700
+        legacy = await client.call_tool(legacy_tool, legacy_args)
+        if result.is_error or legacy.is_error:
+            raise RuntimeError(f"{legacy_tool} generic or legacy session read failed")
+        if split_document and any(
+            cast(dict[str, Any], r.structured_content or {}).get("complete")
+            for r in (result, legacy)
+        ):
+            raise RuntimeError("The selected document did not exercise both pagination paths")
+        post = json.loads(await _collect_snapshot_text(client, result, "browser_read_page"))
+        legacy_data = cast(dict[str, Any], legacy.structured_content or {})
+        identity = legacy_data.get(identity_key)
+        if not identity or post.get(identity_key) != identity:
+            raise RuntimeError(f"{legacy_tool} and browser_read returned different post identities")
+        if legacy_tool == "zhihu_content":
+            document = {key: legacy_data[key] for key in ("platform", "kind", "url", "title")}
+            document["content"] = await _collect_snapshot_text(client, legacy, "site_read_page")
+            if post != document:
+                raise RuntimeError("zhihu_content and browser_read returned different content")
+        elif post != legacy_data:
+            changed = sorted(
+                key
+                for key in post.keys() | legacy_data.keys()
+                if post.get(key) != legacy_data.get(key)
+            )
+            raise RuntimeError(f"{legacy_tool} and browser_read differ in fields {changed}")
+        print(json.dumps({"legacy_tool": legacy_tool, "session": name, "matched": True}))
+    finally:
+        await client.call_tool("browser_close_session", {"session": name})
+
+
+async def _collect_snapshot_text(
+    client: ClientSession, first: CallToolResult, pagination_tool: str
+) -> str:
+    """Join all pages from an immutable content snapshot."""
+    page = cast(dict[str, Any], first.structured_content or {})
+    snapshot_id = page["snapshot_id"]
+    chunks: list[str] = []
+    offset = 0
+    while True:
+        if page["snapshot_id"] != snapshot_id or page["range_start"] != offset:
+            raise RuntimeError(f"{pagination_tool} changed the snapshot or skipped text")
+        chunks.append(str(page["content"]))
+        offset += len(chunks[-1])
+        if page["range_end"] != offset:
+            raise RuntimeError(f"{pagination_tool} returned the wrong range")
+        if page["complete"]:
+            if offset != page["total_chars"] or page["next_offset"] is not None:
+                raise RuntimeError(f"{pagination_tool} ended early")
+            print(json.dumps({"method": pagination_tool, "pages": len(chunks), "chars": offset}))
+            return "".join(chunks)
+        if not chunks[-1] or page["next_offset"] != offset:
+            raise RuntimeError(f"{pagination_tool} made no progress")
+        page = await _read_checked(
+            client,
+            pagination_tool,
+            {"snapshot_id": snapshot_id, "offset": offset, "max_chars": len(chunks[0])},
+        )
+
+
+async def _read_checked(client: ClientSession, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Require a successful live call without printing tokens, post bodies, or comments."""
+    result = await client.call_tool(name, args)
+    if result.is_error or not result.structured_content:
+        raise RuntimeError(f"{name} failed or returned no structured result")
+    return dict(result.structured_content)
+
+
+async def _verify_search_pages(client: ClientSession) -> None:
+    """Check the three search adapters with a public page or offset input."""
+    for source, keyword, key, field, pages in (
+        ("zhihu", "人工智能", "url", "offset", (0, 20)),
+        ("bilibili", "Python", "bvid", "page", (1, 2)),
+        ("xhs", "露营", "note_id", "page", (1, 2)),
+    ):
+        seen: set[str] = set()
+        for number in pages:
+            args: dict[str, Any] = {"source": source, "keyword": keyword, field: number}
+            if source == "zhihu":
+                args["search_type"] = "answer"
+            result = await _read_checked(client, "browser_search", args)
+            items = result["items"]
+            ids = {item[key] for item in items if item.get(key)}
+            added = len(ids - seen)
+            print(json.dumps({"source": source, field: number, "count": len(items), "new": added}))
+            if result[field] != number or not added or len(ids) != len(items):
+                raise RuntimeError(f"{source} returned a missing, repeated, or invalid page")
+            seen.update(ids)
+
+
+async def _verify_comment_resume(client: ClientSession, source: str) -> None:
+    """Require two nonempty disjoint batches with the same post and a correct running total."""
+    keyword = "露营" if source == "xhs" else "Python"
+    result = await _read_checked(client, "browser_search", {"source": source, "keyword": keyword})
+    key = "note_id" if source == "xhs" else "aweme_id"
+
+    def popularity(item: dict[str, Any]) -> int:
+        """Prefer a sufficiently busy public thread to exercise a real continuation."""
+        count = str(item["comments"]).strip("+").replace(",", "")
+        try:
+            return int(float(count.rstrip("万")) * (10_000 if count.endswith("万") else 1))
+        except ValueError:
+            return 0
+
+    post = max(result["items"], key=popularity)
+    args: dict[str, Any] = {
+        "url": post["url"],
+        "time_budget_seconds": 10,
+        "expand_replies": source == "xhs",
+    }
+    seen: set[str] = set()
+    for batch in (1, 2):
+        response = await client.call_tool("site_comments", args)
+        if response.is_error or not response.structured_content:
+            raise RuntimeError(f"{source} comment collection failed")
+        page = dict(response.structured_content)
+        if overlay := page.get("overlay"):
+            images = sum(block.type == "image" for block in response.content)
+            print(json.dumps({"source": source, "overlay": overlay["status"], "images": images}))
+            if images != 1 or not overlay["screenshot_available"]:
+                raise RuntimeError(f"{source} failed to attach the overlay screenshot")
+        if page.get("blocked_reason"):
+            if page["complete"] or not page["session_id"]:
+                raise RuntimeError(f"{source} lost the blocked session or claimed completion")
+            raise RuntimeError(
+                f"{source} returned a partial batch and image. Resume test remains unverified."
+            )
+        ids = {item["comment_id"] for item in page["items"]}
+        print(
+            json.dumps(
+                {
+                    "source": source,
+                    "batch": batch,
+                    "new": len(ids - seen),
+                    "replies": sum(item["depth"] > 0 for item in page["items"]),
+                    "duplicates": len(ids & seen),
+                    "collected": page["collected_total"],
+                    "complete": page["complete"],
+                }
+            )
+        )
+        if page[key] != post[key] or not ids or ids & seen or len(ids) != page["fetched"]:
+            raise RuntimeError(f"{source} returned an empty, mismatched or repeated comment batch")
+        seen.update(ids)
+        if len(seen) != page["collected_total"]:
+            raise RuntimeError(f"{source} reported an inconsistent cumulative total")
+        if batch == 1:
+            if not page["session_id"] or not page["budget_exhausted"]:
+                raise RuntimeError(f"{source} fixture did not exercise a resumable stop")
+            args["session_id"] = page["session_id"]
+
+
 async def _find_bilibili_short_video(session: ClientSession) -> str:
     """Find one current short Bilibili video to keep real download smoke tests bounded."""
     for keyword in ("10秒 短视频", "15秒 短视频", "短视频 测试"):
         result = await session.call_tool(
-            "bilibili_search",
-            {"keyword": keyword, "page": 1, "order": "pubdate"},
+            "browser_search",
+            {"source": "bilibili", "keyword": keyword, "page": 1, "order": "pubdate"},
         )
         if result.is_error:
             continue
@@ -80,8 +258,8 @@ async def _find_xhs_media_url(session: ClientSession, media: str) -> str:
     for keyword in keywords:
         for page in (1, 2):
             result = await session.call_tool(
-                "xhs_search",
-                {"keyword": keyword, "page": page},
+                "browser_search",
+                {"source": "xhs", "keyword": keyword, "page": page},
             )
             if result.is_error:
                 continue
@@ -112,6 +290,9 @@ def _arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
             "zhihu",
             "xhs",
             "xhs-media",
+            "pagination",
+            "xhs-resume",
+            "douyin-resume",
             "douyin",
             "douyin-search",
             "douyin-first",
@@ -154,34 +335,40 @@ async def _wait_connected(session: ClientSession) -> dict[str, Any]:
     raise RuntimeError("Chrome Extension did not connect within 20 seconds")
 
 
+def _result_items(data: dict[str, Any]) -> list[dict[str, object]] | None:
+    """Validate a structured item list once before summarizing or selecting a post."""
+    items = data.get("items")
+    if not isinstance(items, list):
+        return None
+    if any(not isinstance(item, dict) for item in cast(list[object], items)):
+        raise RuntimeError("Expected a list of structured records")
+    return cast(list[dict[str, object]], items)
+
+
 def _print_result(name: str, result: CallToolResult) -> dict[str, Any]:
     """Print a bounded summary without dumping full third-party page content."""
     data = cast(dict[str, Any], result.structured_content or {})
     summary: dict[str, object] = {"tool": name, "is_error": result.is_error}
-    items = data.get("items")
-    if isinstance(items, list):
+    items = _result_items(data)
+    if items is not None:
         summary["item_count"] = len(items)
         if "downloaded" in data:
             summary["downloaded"] = data.get("downloaded")
             summary["total_bytes"] = data.get("total_bytes")
             summary["muxed"] = data.get("muxed")
             summary["quality_label"] = data.get("quality_label")
-            if items and isinstance(items[0], dict):
+            if items:
                 summary["first_path"] = items[0].get("path")
-        if name.endswith("_comments"):
-            summary["root_count"] = sum(
-                1 for item in items if isinstance(item, dict) and item.get("depth") == 0
-            )
-            summary["reply_count"] = sum(
-                1 for item in items if isinstance(item, dict) and item.get("depth") != 0
-            )
+        if name.startswith("site_comments"):
+            summary["root_count"] = sum(1 for item in items if item.get("depth") == 0)
+            summary["reply_count"] = sum(1 for item in items if item.get("depth") != 0)
             summary["total"] = data.get("total")
         if "complete" in data:
             summary["complete"] = data.get("complete")
         if "pages_fetched" in data:
             summary["pages_fetched"] = data.get("pages_fetched")
-        if items and isinstance(items[0], dict):
-            first = cast(dict[str, object], items[0])
+        if items:
+            first = items[0]
             summary["first_title"] = (
                 first.get("title")
                 or first.get("question")
@@ -199,7 +386,7 @@ def _print_result(name: str, result: CallToolResult) -> dict[str, Any]:
         summary["image_count"] = len(data.get("images") or [])
         comments = data.get("comments")
         if isinstance(comments, list):
-            summary["comments_returned"] = len(comments)
+            summary["comments_returned"] = len(cast(list[object], comments))
         elif comments is not None:
             summary["comments"] = comments
     elif "post_id" in data:
@@ -244,7 +431,7 @@ def _print_visual_result(name: str, result: CallToolResult) -> dict[str, Any]:
                 "url": data.get("url"),
                 "title": data.get("title"),
                 "image_count": image_count,
-                "element_count": len(elements),
+                "element_count": len(cast(list[object], elements)),
                 "scroll_y": cast(dict[str, object], data.get("viewport") or {}).get("scroll_y"),
             },
             ensure_ascii=False,
@@ -289,6 +476,17 @@ async def _run(site: str) -> None:
                     ensure_ascii=False,
                 )
             )
+            if site == "pagination":
+                await _compare_site_post(
+                    session,
+                    "https://zhuanlan.zhihu.com/p/31863323446",
+                    "zhihu_content",
+                    "url",
+                    split_document=True,
+                )
+                await _verify_search_pages(session)
+            if site in {"xhs-resume", "douyin-resume"}:
+                await _verify_comment_resume(session, site.removesuffix("-resume"))
             if site in {"all", "auth"}:
                 for platform in ("zhihu", "xhs", "douyin", "x", "reddit"):
                     result = await session.call_tool(
@@ -309,57 +507,56 @@ async def _run(site: str) -> None:
                         )
                     )
             if site in {"all", "zhihu"}:
-                result = await session.call_tool("zhihu_search", {"keyword": "MCP"})
-                data = _print_result("zhihu_search", result)
-                items = data.get("items")
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    first = cast(dict[str, object], items[0])
-                    content = await session.call_tool(
-                        "zhihu_content",
-                        {"url": first.get("url"), "max_chars": 2000},
-                    )
-                    _print_result("zhihu_content", content)
+                result = await session.call_tool(
+                    "browser_search", {"source": "zhihu", "keyword": "MCP"}
+                )
+                data = _print_result("browser_search[zhihu]", result)
+                items = _result_items(data)
+                if items:
+                    first = items[0]
+                    await _compare_site_post(session, first.get("url"), "zhihu_content", "url")
                 invitations = await session.call_tool("zhihu_invitations", {})
                 _print_result("zhihu_invitations", invitations)
             if site in {"all", "xhs"}:
                 user_notes = await session.call_tool("xhs_user_notes", {"max_pages": 5})
                 _print_result("xhs_user_notes", user_notes)
-                result = await session.call_tool("xhs_search", {"keyword": "露营"})
-                data = _print_result("xhs_search", result)
-                items = data.get("items")
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    first = cast(dict[str, object], items[0])
-                    note = await session.call_tool("xhs_note", {"url": first.get("url")})
-                    _print_result("xhs_note", note)
+                result = await session.call_tool(
+                    "browser_search", {"source": "xhs", "keyword": "露营"}
+                )
+                data = _print_result("browser_search[xhs]", result)
+                items = _result_items(data)
+                if items:
+                    first = items[0]
+                    await _compare_site_post(session, first.get("url"), "xhs_note", "note_id")
             if site in {"xhs-media"}:
                 image_url = await _find_xhs_media_url(session, "images")
                 image_download = await session.call_tool(
-                    "xhs_download",
+                    "site_download",
                     {
                         "url": image_url,
                         "media": "images",
                         "max_file_mb": 256,
                     },
                 )
-                _print_result("xhs_download[images]", image_download)
+                _print_result("site_download[xhs][images]", image_download)
                 video_url = await _find_xhs_media_url(session, "video")
                 video_download = await session.call_tool(
-                    "xhs_download",
+                    "site_download",
                     {
                         "url": video_url,
                         "media": "video",
                         "max_file_mb": 512,
                     },
                 )
-                _print_result("xhs_download[video]", video_download)
+                _print_result("site_download[xhs][video]", video_download)
             if site in {"douyin", "douyin-search"}:
                 result = await session.call_tool(
-                    "douyin_search",
-                    {"keyword": "牵手 APP", "limit": 5},
+                    "browser_search",
+                    {"source": "douyin", "keyword": "牵手 APP", "limit": 5},
                 )
-                data = _print_result("douyin_search", result)
-                items = data.get("items")
-                if site == "douyin-search" and isinstance(items, list):
+                data = _print_result("browser_search[douyin]", result)
+                items = _result_items(data)
+                if site == "douyin-search" and items is not None:
                     print(
                         json.dumps(
                             {
@@ -373,89 +570,85 @@ async def _run(site: str) -> None:
                                         "url": item.get("url"),
                                     }
                                     for item in items
-                                    if isinstance(item, dict)
                                 ]
                             },
                             ensure_ascii=False,
                             indent=2,
                         )
                     )
-                if (
-                    site == "douyin"
-                    and isinstance(items, list)
-                    and items
-                    and isinstance(items[0], dict)
-                ):
-                    first = cast(dict[str, object], items[0])
-                    video = await session.call_tool("douyin_video", {"url": first.get("url")})
-                    _print_result("douyin_video", video)
+                if site == "douyin" and items:
+                    first = items[0]
+                    video = await session.call_tool("site_video", {"url": first.get("url")})
+                    _print_result("site_video[douyin]", video)
                     comments = await session.call_tool(
-                        "douyin_comments",
+                        "site_comments",
                         {"url": first.get("url"), "max_comments": 30},
                     )
-                    _print_result("douyin_comments", comments)
+                    _print_result("site_comments[douyin]", comments)
             if site in {"douyin-comments"}:
                 comments = await session.call_tool(
-                    "douyin_comments",
+                    "site_comments",
                     {
                         "url": "https://www.douyin.com/video/7478048831087725875",
                         "max_comments": 30,
                     },
                 )
-                _print_result("douyin_comments", comments)
+                _print_result("site_comments[douyin]", comments)
             if site in {"all", "bilibili"}:
                 result = await session.call_tool(
-                    "bilibili_search",
-                    {"keyword": "OpenAI", "page": 1},
+                    "browser_search",
+                    {"source": "bilibili", "keyword": "OpenAI", "page": 1},
                 )
-                data = _print_result("bilibili_search", result)
-                items = data.get("items")
-                if isinstance(items, list) and items and isinstance(items[0], dict):
+                data = _print_result("browser_search[bilibili]", result)
+                items = _result_items(data)
+                if items:
                     video = await session.call_tool(
-                        "bilibili_video",
+                        "site_video",
                         {"url": items[0].get("url")},
                     )
-                    _print_result("bilibili_video", video)
+                    _print_result("site_video[bilibili]", video)
             if site == "bilibili-download":
                 with TemporaryDirectory(prefix="browser-mcp-bilibili-smoke-") as temporary:
                     url = await _find_bilibili_short_video(session)
                     destination = Path(temporary)
                     video = await session.call_tool(
-                        "bilibili_download_video",
+                        "site_download",
                         {
+                            "media": "video",
                             "url": url,
                             "output_dir": str(destination / "video"),
                             "max_file_mb": 64,
                         },
                     )
-                    _print_result("bilibili_download_video", video)
+                    _print_result("site_download[bilibili][video]", video)
                     audio = await session.call_tool(
-                        "bilibili_download_audio",
+                        "site_download",
                         {
+                            "media": "audio",
                             "url": url,
                             "output_dir": str(destination / "audio"),
                             "max_file_mb": 64,
                         },
                     )
-                    _print_result("bilibili_download_audio", audio)
+                    _print_result("site_download[bilibili][audio]", audio)
             if site in {"douyin-first"}:
                 first_url = "https://www.douyin.com/video/7478048831087725875"
                 download = await session.call_tool(
-                    "douyin_download",
+                    "site_download",
                     {
                         "url": first_url,
                         "media": "video",
                         "max_file_mb": 256,
                     },
                 )
-                _print_result("douyin_download", download)
+                _print_result("site_download[douyin]", download)
                 comments = await session.call_tool(
-                    "douyin_comments",
+                    "site_comments",
                     {"url": first_url, "max_comments": 100},
                 )
-                comment_data = _print_result("douyin_comments", comments)
-                comment_items = comment_data.get("items")
-                if isinstance(comment_items, list):
+                comment_data = _print_result("site_comments[douyin]", comments)
+                comment_items = _result_items(comment_data)
+                if comment_items is not None:
                     print(
                         json.dumps(
                             {
@@ -470,7 +663,6 @@ async def _run(site: str) -> None:
                                         "ip_location": item.get("ip_location"),
                                     }
                                     for item in comment_items
-                                    if isinstance(item, dict)
                                 ]
                             },
                             ensure_ascii=False,
@@ -481,15 +673,15 @@ async def _run(site: str) -> None:
                 with TemporaryDirectory(prefix="browser-mcp-media-smoke-") as temporary:
                     destination = Path(temporary)
                     xhs_search = await session.call_tool(
-                        "xhs_search",
-                        {"keyword": "牵手 APP", "page": 1},
+                        "browser_search",
+                        {"source": "xhs", "keyword": "牵手 APP", "page": 1},
                     )
-                    xhs_data = _print_result("xhs_search", xhs_search)
+                    xhs_data = _print_result("browser_search[xhs]", xhs_search)
                     xhs_items = xhs_data.get("items")
                     if isinstance(xhs_items, list) and xhs_items:
                         first_xhs = cast(dict[str, object], xhs_items[0])
                         xhs_download = await session.call_tool(
-                            "xhs_download",
+                            "site_download",
                             {
                                 "url": first_xhs.get("url"),
                                 "media": "all",
@@ -497,17 +689,17 @@ async def _run(site: str) -> None:
                                 "max_file_mb": 256,
                             },
                         )
-                        _print_result("xhs_download", xhs_download)
+                        _print_result("site_download[xhs]", xhs_download)
                     douyin_search = await session.call_tool(
-                        "douyin_search",
-                        {"keyword": "牵手 APP", "limit": 5},
+                        "browser_search",
+                        {"source": "douyin", "keyword": "牵手 APP", "limit": 5},
                     )
-                    douyin_data = _print_result("douyin_search", douyin_search)
+                    douyin_data = _print_result("browser_search[douyin]", douyin_search)
                     douyin_items = douyin_data.get("items")
                     if isinstance(douyin_items, list) and douyin_items:
                         first_douyin = cast(dict[str, object], douyin_items[0])
                         douyin_download = await session.call_tool(
-                            "douyin_download",
+                            "site_download",
                             {
                                 "url": first_douyin.get("url"),
                                 "media": "all",
@@ -515,14 +707,14 @@ async def _run(site: str) -> None:
                                 "max_file_mb": 256,
                             },
                         )
-                        _print_result("douyin_download", douyin_download)
+                        _print_result("site_download[douyin]", douyin_download)
             if site in {"download-matrix", "download-douyin-note"}:
                 with TemporaryDirectory(prefix="browser-mcp-media-matrix-") as temporary:
                     destination = Path(temporary)
                     if site == "download-matrix":
                         xhs_video_url = await _find_xhs_media_url(session, "video")
                         xhs_video = await session.call_tool(
-                            "xhs_download",
+                            "site_download",
                             {
                                 "url": xhs_video_url,
                                 "media": "video",
@@ -530,28 +722,19 @@ async def _run(site: str) -> None:
                                 "max_file_mb": 256,
                             },
                         )
-                        _print_result("xhs_download[video]", xhs_video)
+                        _print_result("site_download[xhs][video]", xhs_video)
                     douyin_search = await session.call_tool(
-                        "douyin_search",
-                        {"keyword": "旅行攻略 图文", "limit": 20},
+                        "browser_search",
+                        {"source": "douyin", "keyword": "旅行攻略 图文", "limit": 20},
                     )
-                    douyin_data = _print_result("douyin_search[note]", douyin_search)
-                    douyin_items = douyin_data.get("items")
-                    note_item = (
-                        next(
-                            (
-                                item
-                                for item in douyin_items
-                                if isinstance(item, dict) and item.get("aweme_type") == "note"
-                            ),
-                            None,
-                        )
-                        if isinstance(douyin_items, list)
-                        else None
+                    douyin_data = _print_result("browser_search[douyin][note]", douyin_search)
+                    douyin_items = _result_items(douyin_data) or []
+                    note_item = next(
+                        (item for item in douyin_items if item.get("aweme_type") == "note"), None
                     )
-                    if isinstance(note_item, dict):
+                    if note_item is not None:
                         douyin_images = await session.call_tool(
-                            "douyin_download",
+                            "site_download",
                             {
                                 "url": note_item.get("url"),
                                 "media": "images",
@@ -559,38 +742,37 @@ async def _run(site: str) -> None:
                                 "max_file_mb": 256,
                             },
                         )
-                        _print_result("douyin_download[images]", douyin_images)
+                        _print_result("site_download[douyin][images]", douyin_images)
                     else:
-                        print(json.dumps({"tool": "douyin_download[images]", "skipped": True}))
+                        print(
+                            json.dumps({"tool": "site_download[douyin][images]", "skipped": True})
+                        )
             if site in {"all", "x"}:
                 result = await session.call_tool(
-                    "x_search",
-                    {"keyword": "OpenAI", "sort": "latest", "limit": 5},
+                    "browser_search",
+                    {"source": "x", "keyword": "OpenAI", "sort": "latest", "limit": 5},
                 )
-                data = _print_result("x_search", result)
-                items = data.get("items")
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    first = cast(dict[str, object], items[0])
-                    post = await session.call_tool("x_post", {"url": first.get("url")})
-                    _print_result("x_post", post)
+                data = _print_result("browser_search[x]", result)
+                items = _result_items(data)
+                if items:
+                    first = items[0]
+                    await _compare_site_post(session, first.get("url"), "x_post", "post_id")
             if site in {"all", "reddit"}:
                 result = await session.call_tool(
-                    "reddit_search",
-                    {"keyword": "OpenAI", "limit": 5},
+                    "browser_search",
+                    {"source": "reddit", "keyword": "OpenAI", "limit": 5},
                 )
-                data = _print_result("reddit_search", result)
-                items = data.get("items")
-                if isinstance(items, list) and items and isinstance(items[0], dict):
-                    first = cast(dict[str, object], items[0])
-                    post = await session.call_tool(
-                        "reddit_post",
-                        {"url": first.get("url"), "max_comments": 5},
-                    )
-                    _print_result("reddit_post", post)
+                data = _print_result("browser_search[reddit]", result)
+                items = _result_items(data)
+                if items:
+                    first = items[0]
+                    await _compare_site_post(session, first.get("url"), "reddit_post", "post_id")
             if site in {"all", "search"}:
-                for tool in ("google_search", "bing_search", "sogou_search"):
-                    result = await session.call_tool(tool, {"keyword": "OpenAI", "limit": 5})
-                    _print_result(tool, result)
+                for source in ("google", "bing", "sogou"):
+                    result = await session.call_tool(
+                        "browser_search", {"source": source, "keyword": "OpenAI", "limit": 5}
+                    )
+                    _print_result(f"browser_search[{source}]", result)
             if site in {"interaction"}:
                 result = await session.call_tool(
                     "browser_snapshot",

@@ -134,7 +134,9 @@ class FakeBridge:
                 final_url="https://www.douyin.com/",
                 html="<button>登录</button>",
             )
-        if host == "x.com" and path == "/home":
+        if host == "x.com" and (
+            path == "/home" or (path == "/search" and not self.logged_in_sites["x"])
+        ):
             if self.logged_in_sites["x"]:
                 return BrowserFetchPayload(
                     final_url="https://x.com/home",

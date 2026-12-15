@@ -115,9 +115,9 @@ export const commentSessionHydration = hydrateCommentSessions();
  * The fingerprint check keeps a session bound to the exact post it was opened for, so a stale
  * id from another note can never silently return that note's comments.
  */
-export function findCommentSession(sessionId, { platform, fingerprint }) {
+export function findCommentSession(sessionId, { platform, fingerprint, port }) {
   const session = commentSessions.get(sessionId);
-  if (!session) return null;
+  if (!session || session.port !== port || session.expiresAt <= Date.now()) return null;
   if (session.platform !== platform || session.fingerprint !== fingerprint) return null;
   return session;
 }
@@ -180,7 +180,7 @@ export async function closeCommentSession(session) {
 export async function sweepCommentSessions() {
   const now = Date.now();
   for (const session of [...commentSessions.values()]) {
-    if (session.expiresAt > now) continue;
+    if (session.busy || session.expiresAt > now) continue;
     await closeCommentSession(session);
   }
 }

@@ -10,6 +10,7 @@ function forwardObservedResponse(event) {
       type: "xhs-response",
       url: data.url,
       body: data.body,
+      searchPage: Number.isSafeInteger(data.searchPage) ? data.searchPage : null,
       status: data.status,
       truncated: data.truncated === true,
     })

@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="GROUPS",
         help=(
             "comma-separated tool groups to expose (core, search, site, zhihu, xhs, "
-            "douyin, bilibili, reddit, x); default: every group"
+            "douyin, bilibili, reddit, x) or legacy for all original names; default: compact tools"
         ),
     )
     upgrade = subcommands.add_parser("upgrade", help="check or apply a safe source update")

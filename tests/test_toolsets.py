@@ -6,14 +6,16 @@ import asyncio
 
 import pytest
 
-from browser_mcp.config import TOOL_GROUP_NAMES, AppSettings
+from browser_mcp.config import TOOL_GROUP_NAMES, AppSettings, parse_toolsets
 from browser_mcp.mcp.server import TOOL_GROUP_BY_NAME, create_server, exposed_tool_names
 
 
 def _names(settings: AppSettings) -> list[str]:
+    """Return the sorted discovery surface for an isolated connection."""
     server = create_server(settings)
 
     async def list_names() -> list[str]:
+        """Collect discovery names through the public SDK."""
         tools = await server.list_tools()
         return sorted(tool.name for tool in tools)
 
@@ -22,14 +24,25 @@ def _names(settings: AppSettings) -> list[str]:
 
 def test_every_group_covers_every_registered_tool() -> None:
     """The group table must stay in step with the tools the server registers."""
-    assert len(_names(AppSettings())) == 42
+    assert set(_names(AppSettings(toolsets=parse_toolsets("legacy")))) == set(TOOL_GROUP_BY_NAME)
     assert len(TOOL_GROUP_BY_NAME) == 42
     assert set(TOOL_GROUP_NAMES) == set(TOOL_GROUP_BY_NAME.values())
 
 
-def test_default_keeps_every_tool() -> None:
-    """An unset selection preserves the previous behavior."""
-    assert len(_names(AppSettings(toolsets=None))) == 42
+def test_default_exposes_compact_catalog() -> None:
+    """Default discovery exposes distinct operations without per-platform aliases."""
+    names = _names(AppSettings())
+    assert len(names) == 21
+    assert set(names) - TOOL_GROUP_BY_NAME.keys() == {
+        "browser_search",
+        "site_comments",
+        "site_download",
+        "site_engagement",
+        "site_video",
+    }
+    assert not any(name.endswith("_search") and name != "browser_search" for name in names)
+    with pytest.raises(ValueError, match="unknown group"):
+        parse_toolsets("legacy,core")
 
 
 def test_core_and_search_are_the_small_default_set() -> None:

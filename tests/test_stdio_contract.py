@@ -54,35 +54,18 @@ async def test_stdio_initialize_list_call_and_clean_shutdown(tmp_path: Path) -> 
                 "browser_select",
                 "browser_upload",
                 "site_login_status",
-                "zhihu_search",
-                "zhihu_content",
                 "zhihu_invitations",
-                "bilibili_search",
-                "bilibili_video",
-                "bilibili_download_video",
-                "bilibili_download_audio",
-                "xhs_search",
-                "xhs_note",
-                "xhs_like",
-                "xhs_collect",
-                "xhs_download",
-                "xhs_comments",
                 "xhs_user_notes",
-                "douyin_search",
-                "douyin_video",
-                "douyin_like",
-                "douyin_collect",
-                "douyin_download",
-                "douyin_comments",
-                "x_search",
-                "x_post",
-                "reddit_search",
-                "reddit_post",
-                "google_search",
-                "bing_search",
-                "sogou_search",
-                "site_read_page",
+                "browser_search",
+                "site_video",
+                "site_comments",
+                "site_download",
+                "site_engagement",
             ]
+            # An old client can still issue direct calls without changing subsequent lists.
+            alias = await session.call_tool("site_read_page", {"snapshot_id": "missing"})
+            assert alias.is_error and "not found or expired" in str(alias.content)
+            assert (await session.list_tools()).tools == tools.tools
             assert unavailable.is_error is True
             assert status.is_error is False
             assert status.structured_content is not None

@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from browser_mcp.sites.models import (
+    CommentOverlay,
     XhsComment,
     XhsCommentsRequest,
     XhsCommentsResult,
@@ -20,6 +21,7 @@ from browser_mcp.sites.models import (
     XhsUserNoteItem,
     XhsUserNotesRequest,
     XhsUserNotesResult,
+    new_comment_ids,
 )
 
 
@@ -59,12 +61,17 @@ def shape_xhs_search(raw: dict[str, Any], request: XhsSearchRequest) -> XhsSearc
     raw_items = data.get("items") if isinstance(data.get("items"), list) else raw.get("items")
     records = cast(list[object], raw_items) if isinstance(raw_items, list) else []
     items: list[XhsSearchItem] = []
-    for index, raw_item in enumerate(records):
+    seen: set[str] = set()
+    for raw_item in records:
         item = _object(raw_item)
+        # Related-query cards share the feed but have no navigable note identity.
+        if item.get("model_type") not in (None, "note") and not item.get("note_card"):
+            continue
         note = _object(item.get("note_card")) or item
         note_id = _string(item.get("id")) or _string(note.get("id"))
-        if not note_id:
+        if not note_id or note_id in seen:
             continue
+        seen.add(note_id)
         token = _string(item.get("xsec_token")) or _string(note.get("xsec_token"))
         user = _object(note.get("user"))
         stats = _object(note.get("interact_info"))
@@ -77,7 +84,7 @@ def shape_xhs_search(raw: dict[str, Any], request: XhsSearchRequest) -> XhsSearc
                 cover_url = _string(_object(first_image).get("url"))
         items.append(
             XhsSearchItem(
-                index=(request.page - 1) * 20 + index + 1,
+                index=(request.page - 1) * 20 + len(items) + 1,
                 note_id=note_id,
                 xsec_token=token,
                 url=_build_note_url(note_id, token, "pc_search"),
@@ -298,6 +305,7 @@ def shape_xhs_comments(
                 depth=1 if is_sub_page else 0,
             )
 
+    order = new_comment_ids(raw, order)
     limit_reached = raw.get("limit_reached") is True or len(order) > request.max_comments
     selected_ids = order[: request.max_comments]
     items = tuple(
@@ -306,13 +314,17 @@ def shape_xhs_comments(
     )
     total = _optional_integer(raw.get("expected_count"))
     session_id = _string(raw.get("session_id")) or None
+    overlay = CommentOverlay.from_bridge(raw)
+    blocked = overlay is not None and overlay.status == "blocked"
     return XhsCommentsResult(
+        overlay=overlay,
+        blocked_reason="page_overlay" if blocked else None,
         note_id=identity.note_id,
         url=_build_note_url(identity.note_id, identity.xsec_token, identity.xsec_source),
         total=total if total is not None and total >= 0 else None,
         fetched=len(items),
         collected_total=_optional_integer(raw.get("collected_total")) or len(items),
-        complete=raw.get("complete") is True and not limit_reached,
+        complete=raw.get("complete") is True and not limit_reached and not blocked,
         limit_reached=limit_reached,
         budget_exhausted=raw.get("budget_exhausted") is True,
         session_id=session_id,

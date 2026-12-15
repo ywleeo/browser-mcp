@@ -120,15 +120,22 @@ class ExtensionBundle:
             source_names = (
                 "background.js",
                 "background_tabs.js",
+                "comment_collector.js",
+                "comment_overlay.js",
                 "comment_sessions.js",
                 "content_bridge.js",
                 "content_inject.js",
+                "douyin_comments.js",
                 "douyin_content_bridge.js",
                 "douyin_content_inject.js",
+                "interaction_confirmation.js",
                 "interaction_upload.js",
                 "manifest.json",
                 "options.html",
                 "options.js",
+                "xhs_comments.js",
+                "xhs_note.js",
+                "xhs_search.js",
                 "zhihu_api.js",
             )
             if all((source_dir / name).is_file() for name in source_names):

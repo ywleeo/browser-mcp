@@ -99,6 +99,8 @@ def extract_content(payload: BrowserFetchPayload, mode: ExtractMode) -> str:
         return _format_page(_extract_title(payload.html), payload.final_url, payload.text)
     if mode is ExtractMode.RAW:
         return _format_page(_extract_title(payload.html), payload.final_url, payload.html)
+    if mode is ExtractMode.STRUCTURED:
+        raise ExtractionError("structured extraction requires a site adapter")
     if payload.xhr is None:
         raise ExtractionError("extension response is missing XHR capture data")
     return _format_xhr(payload.final_url, payload.xhr)

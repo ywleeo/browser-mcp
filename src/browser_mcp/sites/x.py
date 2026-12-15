@@ -23,6 +23,7 @@ from browser_mcp.sites.models import (
 )
 
 _STATUS_PATH = re.compile(r"^/([A-Za-z0-9_]{1,15})/status/(\d+)(?:/)?$")
+_X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
 
 
 class XParseError(ValueError):
@@ -41,7 +42,7 @@ def parse_x_post_url(url: str) -> XPostIdentity:
     """Accept one exact x.com or twitter.com status URL."""
     parsed = urlsplit(url.strip())
     hostname = (parsed.hostname or "").lower()
-    if hostname not in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}:
+    if hostname not in _X_HOSTS:
         raise XParseError(f"not a supported X host: {hostname or '(missing)'}")
     match = _STATUS_PATH.fullmatch(parsed.path)
     if match is None:
@@ -83,7 +84,13 @@ def _parse_article(article: Any, index: int) -> XPostItem | None:
     """Normalize one semantic X tweet article while ignoring incomplete placeholders."""
     time_node = first_node(article, ".//a[contains(@href, '/status/')]/time")
     status_anchor = time_node.getparent() if time_node is not None else None
-    status_path = attribute(status_anchor, "href").split("?", maxsplit=1)[0]
+    timestamp_link = urlsplit(attribute(status_anchor, "href"))
+    if timestamp_link.scheme not in {"", "https", "http"} or (
+        timestamp_link.netloc and timestamp_link.hostname not in _X_HOSTS
+    ):
+        return None
+    # Edited posts link their timestamp to edit history on the permalink page.
+    status_path = timestamp_link.path.rstrip("/").removesuffix("/history")
     match = _STATUS_PATH.fullmatch(status_path)
     if match is None:
         return None

@@ -25,7 +25,8 @@ function makeRegistry(browser = { tabs: new Map(), stored: {}, nextId: 0, window
        closeManagedInteractionTab, cleanupBridgeSessionsForPort })`,
     {
       Date: { now: () => ++browser.nextId },
-      console,
+      console: { info: () => {}, warn: console.warn },
+      forgetClickReceipts: async () => {},
       closeInteractionDebugger: async () => {},
       chrome: {
         storage: { session: {

@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from browser_mcp.sites.models import (
+    CommentOverlay,
     DouyinComment,
     DouyinCommentsRequest,
     DouyinCommentsResult,
@@ -19,6 +20,7 @@ from browser_mcp.sites.models import (
     DouyinSearchRequest,
     DouyinSearchResult,
     DouyinVideoResult,
+    new_comment_ids,
 )
 
 
@@ -188,14 +190,14 @@ def shape_douyin_comments(
         for reply in replies:
             collect(reply, root_id=resolved_root, parent_id=comment_id, depth=depth + 1)
 
-    total: int | None = None
+    total = _optional_integer(raw.get("expected_count"))
     raw_pages = raw.get("pages")
     pages = cast(list[object], raw_pages) if isinstance(raw_pages, list) else []
     for raw_page in pages:
         page = _object(raw_page)
         payload = _object(page.get("payload")) or page
         page_total = _optional_integer(payload.get("total"))
-        if page_total is not None:
+        if page_total is not None and page.get("kind") != "reply":
             total = max(total or 0, page_total)
         raw_comments = payload.get("comments")
         comments = cast(list[object], raw_comments) if isinstance(raw_comments, list) else []
@@ -208,6 +210,7 @@ def shape_douyin_comments(
                 depth=1 if page_kind == "reply" else 0,
             )
 
+    order = new_comment_ids(raw, order)
     selected = order[: request.max_comments]
     items = tuple(
         DouyinComment(index=index, **records[comment_id])
@@ -215,13 +218,17 @@ def shape_douyin_comments(
     )
     limit_reached = raw.get("limit_reached") is True or len(order) > request.max_comments
     complete = raw.get("complete") is True and not limit_reached
+    overlay = CommentOverlay.from_bridge(raw)
+    blocked = overlay is not None and overlay.status == "blocked"
     return DouyinCommentsResult(
+        overlay=overlay,
+        blocked_reason="page_overlay" if blocked else None,
         aweme_id=identity.aweme_id,
         url=_aweme_url(identity.aweme_id, identity.page_kind),
         total=total,
         fetched=len(items),
         collected_total=_optional_integer(raw.get("collected_total")) or len(items),
-        complete=complete,
+        complete=complete and not blocked,
         limit_reached=limit_reached,
         budget_exhausted=raw.get("budget_exhausted") is True,
         session_id=_string(raw.get("session_id")) or None,

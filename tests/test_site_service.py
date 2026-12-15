@@ -611,6 +611,7 @@ async def test_rendered_search_services_build_safe_engine_and_social_urls(tmp_pa
     bridge.payload = BrowserFetchPayload(
         final_url="https://x.com/search?q=MCP+browser&src=typed_query&f=live",
         html="""
+        <a data-testid="AppTabBar_Profile_Link" href="/alice">Profile</a>
         <article data-testid="tweet">
           <div data-testid="User-Name"><span>Alice</span><span>@alice</span></div>
           <a href="/alice/status/123"><time datetime="2026-08-12T00:00:00Z"></time></a>
@@ -625,6 +626,8 @@ async def test_rendered_search_services_build_safe_engine_and_social_urls(tmp_pa
 
     assert x_result.items[0].post_id == "123"
     assert str(bridge.fetches[-1].url).endswith("q=MCP+browser&src=typed_query&f=live")
+    assert len(bridge.fetches) == 4
+    assert bridge.fetches[-1].wait_for is not None
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 const source = readFileSync(new URL("../../extension/background.js", import.meta.url), "utf8");
 const queuePath = source.slice(
   source.indexOf("async function runInteractionTask"),
-  source.indexOf("/** Keep same-session actions ordered"),
+  source.indexOf("/** Keep same-session actions and reads ordered"),
 );
 const focusPath = source.slice(
   source.indexOf("const INTERACTION_ACTIONS ="),
@@ -24,6 +24,7 @@ async function dispatch(action, {
   const tab = { id: 11, windowId: 21, url: "https://example.com/", active };
   const captureState = async () => ({ state: { viewport: {}, elements: [] } });
   const run = runInNewContext(`${queuePath}\n${focusPath}\ndispatchBrowserInteraction`, {
+    performance,
     chrome: {
       debugger: { detach: async () => { calls.push("detach"); finishCommand(); } },
       tabs: {

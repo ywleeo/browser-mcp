@@ -8,6 +8,9 @@ from typing import Annotated, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
+# Keep names stable across tools and safe to report in logs and Chrome session storage.
+BrowserSessionName = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
+
 
 class ExtractMode(StrEnum):
     """Supported strategies for extracting a rendered webpage."""
@@ -16,6 +19,7 @@ class ExtractMode(StrEnum):
     TEXT = "text"
     RAW = "raw"
     XHR = "xhr"
+    STRUCTURED = "structured"
 
 
 class BrowserStatus(BaseModel):
@@ -40,12 +44,33 @@ class BrowserStatus(BaseModel):
 
 
 class BrowserReadRequest(BaseModel):
-    """Validated input for loading and extracting one public webpage."""
+    """Validated input for extracting a new public URL or an existing session."""
 
-    url: HttpUrl
+    url: HttpUrl | None = None
+    session: BrowserSessionName | None = None
     extract: ExtractMode = ExtractMode.READABILITY
-    wait_ms: int = Field(default=800, ge=0, le=30_000)
+    wait_for: BrowserPageCondition | None = None
+    wait_ms: int = Field(
+        default_factory=lambda values: (
+            5000
+            if values.get("wait_for") or values.get("extract") == ExtractMode.STRUCTURED
+            else 0
+            if values.get("session") is not None
+            else 800
+        ),
+        ge=0,
+        le=30_000,
+    )
     max_chars: int = Field(default=10_000, ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def validate_source(self) -> BrowserReadRequest:
+        """Require an unambiguous source and reserve XHR capture for a fresh navigation."""
+        if (self.url is None) == (self.session is None):
+            raise ValueError("provide exactly one of url or session")
+        if self.session is not None and self.extract is ExtractMode.XHR:
+            raise ValueError("XHR capture requires a URL so Chrome can listen before navigation")
+        return self
 
 
 class XhrEntry(BaseModel):
@@ -70,6 +95,7 @@ class BrowserFetchPayload(BaseModel):
     text: str | None = None
     xhr: tuple[XhrEntry, ...] | None = None
     warnings: tuple[str, ...] = ()
+    site_data: dict[str, object] | None = None
 
 
 class SnapshotPageRequest(BaseModel):
@@ -144,6 +170,36 @@ class BrowserViewport(BaseModel):
         return normalized
 
 
+BrowserClickActionId = Annotated[
+    str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")
+]
+
+
+class BrowserPageCondition(BaseModel):
+    """One bounded, read-only condition evaluated on the top-level page."""
+
+    kind: Literal["text_visible", "selector_visible", "selector_enabled", "url_contains"]
+    value: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def require_value(self) -> BrowserPageCondition:
+        """Reject whitespace-only conditions that could match any page."""
+        if not self.value.strip():
+            raise ValueError("wait_for.value must contain non-whitespace characters")
+        return self
+
+
+class BrowserActionStatus(BaseModel):
+    """Separate browser input delivery from observation of the requested page condition."""
+
+    input: Literal["not_sent", "sent", "unknown"]
+    condition: Literal[
+        "not_requested", "not_checked", "already_matched", "matched", "timed_out", "interrupted"
+    ]
+    replayed: bool = False
+    action_id: BrowserClickActionId | None = None
+
+
 class BrowserPageState(BaseModel):
     """Agent-facing visual page state returned after snapshots and actions."""
 
@@ -156,6 +212,7 @@ class BrowserPageState(BaseModel):
     visible_text: str = ""
     warnings: tuple[str, ...] = ()
     dialog: BrowserDialogState | None = None
+    action_status: BrowserActionStatus | None = None
 
 
 class BrowserVisualResult(BaseModel):
@@ -165,14 +222,11 @@ class BrowserVisualResult(BaseModel):
     screenshot_data: str = Field(repr=False, min_length=1)
 
 
-# Keep names stable across tools and safe to report in errors and Chrome session storage.
-BrowserSessionName = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]+$")]
-
-
 class BrowserInteractionRequest(BaseModel):
     """Select the managed session that owns the page and its element references."""
 
     session: BrowserSessionName | None = None
+    wait_for: BrowserPageCondition | None = None
 
 
 class BrowserCloseSessionRequest(BaseModel):
@@ -243,6 +297,7 @@ class BrowserClickRequest(BrowserInteractionRequest):
     y: float | None = Field(default=None, ge=0)
     coordinate_space: BrowserClickCoordinateSpace = BrowserClickCoordinateSpace.SCREENSHOT
     wait_ms: int = Field(default=500, ge=0, le=30_000)
+    action_id: BrowserClickActionId | None = None
 
     @model_validator(mode="after")
     def validate_target(self) -> BrowserClickRequest:

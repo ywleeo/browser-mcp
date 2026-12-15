@@ -124,6 +124,11 @@ def parse_zhihu_search(raw: dict[str, Any], request: ZhihuSearchRequest) -> Zhih
         typed_record = _object(record)
         if not typed_record or typed_record.get("type") != "search_result":
             continue
+        if request.search_type is ZhihuSearchType.ANSWER:
+            # Answers are mixed into a general page. Preserve the upstream offset and
+            # has_more even when this particular page contains no matching answers.
+            if _object(typed_record.get("object")).get("type") != "answer":
+                continue
         item = _search_item(typed_record, request.offset + len(items) + 1)
         if item is not None:
             items.append(item)
@@ -439,4 +444,7 @@ def _integer(value: object) -> int:
 
 def map_zhihu_search_type(search_type: ZhihuSearchType) -> str:
     """Map public tool filters to Zhihu search_v3's `t` parameter."""
-    return "general" if search_type is ZhihuSearchType.CONTENT else search_type.value
+    # The web endpoint returns an empty terminal page for t=answer.
+    if search_type in {ZhihuSearchType.CONTENT, ZhihuSearchType.ANSWER}:
+        return "general"
+    return search_type.value

@@ -262,18 +262,14 @@ The extension does **not** request the `cookies` permission. Login state is only
 the target page inside the current Chrome Profile; cookies are never returned through MCP tool
 results.
 
-Zhihu, Xiaohongshu, Douyin, X and Reddit tools check the platform login state of the current Chrome
-Profile before doing anything:
-
-- Logged in: proceed.
-- Not logged in: stop and return the platform's login URL, and the client prompts the user to log in.
-- Can't tell: stop, to avoid touching protected content when the login state is ambiguous.
-
-Login state isn't cached. Once you finish logging in in Chrome, just retry the original request.
+Authenticated operations use the current Chrome profile. X and Reddit searches and some
+legacy post reads check the destination for login evidence before probing the home page.
+Login status is never cached. If prompted, sign in through Chrome before retrying.
+`browser_read(session=...)` reads the current page without opening a login probe.
 
 ### Media download
 
-`xhs_download` and `douyin_download` accept these common parameters:
+`site_download` selects the adapter by URL. Xiaohongshu and Douyin accept these options.
 
 - `media`: choose `images`, `video`, or `all`.
 - `output_dir`: optional absolute dir; defaults to `downloads` under the Browser MCP data dir.
@@ -285,15 +281,32 @@ validates the page-derived media URL against platform CDN allowlists, public add
 redirects, and the response media type. Files stream to a `.part` temp file and atomically land on
 disk; the result includes the final path, byte count, Content-Type, and SHA-256.
 
-`bilibili_download_video` and `bilibili_download_audio` share the same absolute-dir, overwrite, and
-size rules. Bilibili usually returns separate DASH video/audio tracks: the video tool losslessly
-muxes them into MP4 via `ffmpeg` when available, and returns the two tracks as separate files when
-it isn't, rather than pretending to have a complete video. The audio-only tool keeps the most
-compatible track. For multipart videos, pass `?p=N` in the URL.
+On Bilibili, `site_download(url=..., media="video")` downloads video with audio. Use
+`media="audio"` for audio only. The default `all` selects video with audio. The default
+limit is 2048 MiB per file. Use `?p=N` to select a part. FFmpeg muxes DASH tracks into
+MP4 when available. Otherwise the tool returns separate files.
 
 ### Comment completeness & resumable collection
 
-`xhs_comments` and `douyin_comments` scroll the comment stream, expand replies, and watch the page's
+`site_comments` expands replies by default. Set `expand_replies=false` to scroll without opening
+reply threads. Inline replies remain available. Use the same options on resume. The `complete`
+flag refers to the selected scope.
+
+**Popup evidence and continuation**
+
+Both comment collectors and their legacy aliases return a native MCP image when they detect
+an obstruction and Chrome can capture it. Images may include account or comment content.
+The extension sends the image to the calling client and keeps it out of logs and session storage.
+Inspect the screenshot, report the visible message, impact and outstanding work to the user,
+and continue independent tasks.
+
+- `overlay.status="cleared"` means collection continued in the same tab after a brief wait.
+- With `blocked_reason="page_overlay"`, keep the partial batch. Let the user handle any login,
+  verification or consent in Chrome. Resume after clearance with the same URL, options and
+  `session_id`. Avoid repeating clicks or reopening the page.
+- With `overlay.screenshot_available=false`, report missing evidence without guessing the cause.
+
+`site_comments` scrolls Xiaohongshu or Douyin comments, expands replies and watches the page's
 own signed pagination requests. In the result, `complete` means every discovered comment stream
 reached its terminal page; `limit_reached` means `max_comments` truncated the collection;
 `pages_fetched` and `scrolls` help diagnose the run.
@@ -317,14 +330,11 @@ fewer times, but make sure the MCP client's single-call timeout (commonly 60s) l
 
 ### Like & collect
 
-`xhs_like`, `xhs_collect`, `douyin_like`, and `douyin_collect` take a post `url` and the desired
-`enabled` state (default `true`). The tool reads the current state, clicks once only if it's out of
-sync, then polls to verify; passing the same state again doesn't toggle it back. Pass `enabled=false`
-to unlike or uncollect.
-
-These four tools modify external account state for the current Chrome Profile. The MCP client must
-get the user's explicit confirmation immediately before each call; the tool won't auto-retry a click
-that didn't verify.
+`site_engagement` requires a post `url`, an `action` (`like` or `collect`) and the desired
+`enabled` state. Set it to `false` to undo the action. Xiaohongshu accepts an existing
+`session`. Douyin rejects a session argument. Obtain explicit user confirmation immediately
+before changing account state. A matching state skips input. If input was sent and the
+outcome is uncertain, observe the page before taking any further action.
 
 ### Extension troubleshooting
 
@@ -378,15 +388,51 @@ sessions are temporary by default, and `default` is kept open. Set
 session, pass its name and a URL to `browser_snapshot` and use the fresh screenshot.
 Pages can load concurrently. Input that needs focus runs one action at a time.
 
+After scrolling or expanding content, call `browser_read(session="form", extract="text")`
+to read the current page without navigating. Pass either `session` or `url`. Session reads share the
+tab's action queue and return an immutable snapshot that `browser_read_page` can paginate. Set
+`wait_ms` to add a settling delay after the tab loads.
+XHR capture requires `url` so listening can begin before navigation.
+
+The extension's service worker console records `browser tab` lifecycle events and
+`browser operation` timings. Use the request and tab IDs to correlate them. The MCP server log
+also records text extraction and snapshot storage timings.
+
+### Waiting for a page condition
+
+Visual tools accept a condition such as `wait_for={"kind":"text_visible","value":"Order received"}`.
+The other kinds are `selector_visible`, `selector_enabled`, and `url_contains`. DOM conditions read
+the main document. With a condition, `wait_ms` is the observation budget. A click skips input and
+reports `already_matched` if its condition was true beforehand.
+
+`action_status.input` reports Chrome input delivery and `action_status.condition` reports the
+observed result. After `input=sent` and `condition=timed_out`, call `browser_snapshot` with the same
+`session` and `wait_for` to continue observing. For submissions, pass a stable `action_id`. In the
+same tab, an ID or identical conditional click among the last 32 recorded clicks is observation-only
+on retry and returns `replayed=true`. Use a new ID for an intentionally repeated action.
+
 ### MCP tools
 
 These tools are called automatically by any MCP-capable client. In daily use just describe your goal;
 you don't need to fill in parameters by hand.
 
+Use the general browser tools for ordinary observation, reading, and actions.
+`browser_read(session="post", extract="structured")` reads an open X post, Xiaohongshu note,
+Zhihu question, answer, or article, or Reddit post as pageable JSON. It also accepts a content URL.
+Default discovery lists **21 tools**. For paginated structured reads, use `browser_read_page`
+and concatenate the content chunks before parsing JSON. Reddit accepts `max_comments` from
+0 to 100 and defaults to 20 rendered comments.
+
+```python
+browser_search(source="x", keyword="OpenAI", sort="latest", limit=5)
+browser_search(source="zhihu", keyword="AI", search_type="answer")
+browser_read(session="post", extract="structured")
+```
+
 | Tool | Scope | What it does |
 | --- | --- | --- |
 | `browser_status` | connection | Checks whether the MCP server and Chrome extension are connected, and returns server version, install mode, source commit, and runnable upgrade commands. |
-| `browser_read` | general | Opens a page in real Chrome and reads article body, visible text, JS-rendered content, and data returned by page requests; can use the current Chrome login state. |
+| `browser_read` | general | Extracts article text, visible text, or rendered HTML from a new `url` or an existing `session`. XHR capture uses `url`. |
 | `browser_read_page` | general | Continues reading paginated content while keeping the same page snapshot as the first read. |
 | `browser_snapshot` | interact | Opens a page in a background Chrome window that shares the current login state, without leaving the user's page; returns a viewport screenshot, visible text, and numbered actionable elements (buttons, links, inputs). With no URL, observes the current page. |
 | `browser_close_session` | interact | Closes a named managed tab and frees a slot. |
@@ -399,40 +445,32 @@ you don't need to fill in parameters by hand.
 | `browser_select` | interact | Picks an option in a native dropdown and returns the resulting state. |
 | `browser_upload` | interact | Attach local files to a file input on the page and return the resulting state. Chrome reads the paths itself, so no native file picker opens and none has to be driven — **never click an upload control to start an upload**, as that opens the OS dialog no browser tool can fill or close. Most upload buttons hide their real `input[type=file]`, which keeps it out of `browser_snapshot`, so call this without `element_id` first: a page with exactly one file input uses it automatically, and when several exist the error lists every candidate with its index, accept filter, and nearby label so you can retry with `index`. Pass `element_id` when the page has no file input yet because the widget creates one on click, or to scope the search to one visible upload button: the control is then clicked with Chrome's file chooser intercepted, so the dialog never appears and Chrome hands over the freshly created input. Paths must be readable regular files; credential directories and sensitive dotfiles are refused. |
 | `site_login_status` | login | Checks whether the current Chrome Profile is logged into Zhihu, Xiaohongshu, Douyin, X, or Reddit; only checks session state, runs no platform task, and returns no cookies. |
-| `zhihu_search` | Zhihu | Searches Zhihu's combined content, answers, articles, or questions; gets titles, authors, summaries, engagement data, and original links. |
-| `zhihu_content` | Zhihu | Reads the body of a Zhihu question, answer, or article — good for summarizing, extracting opinions, or deeper analysis. |
 | `zhihu_invitations` | Zhihu | Lists answer invitations for the logged-in account, including inviter, related question, time, and source. |
-| `xhs_search` | Xiaohongshu | Searches Xiaohongshu notes, sorted by general / newest / hottest; returns titles, authors, covers, and engagement info. |
-| `xhs_note` | Xiaohongshu | Reads a single image/video note's title, body, author, publish time, engagement data, and image/video URLs. |
-| `xhs_like` | Xiaohongshu | Sets a note to the desired liked/unliked state; confirm before calling; re-sending the same state doesn't toggle it back. |
-| `xhs_collect` | Xiaohongshu | Sets a note to the desired collected/uncollected state; confirm before calling; re-sending the same state doesn't toggle it back. |
-| `xhs_download` | Xiaohongshu | Streams a note's images, video, or all media to a local dir; defaults to `downloads` under the Browser MCP data dir, or takes an absolute path. |
-| `xhs_comments` | Xiaohongshu | Scrolls the note's own comment stream and expands replies, deduping by comment ID; returns incremental comments within a time budget, with a resumable `session_id` if incomplete. |
 | `xhs_user_notes` | Xiaohongshu | Lists notes published by the logged-in account or a given account; can page through and dedupe, showing title, publish time, cover, likes, pinned status, and note link. |
-| `douyin_search` | Douyin | Searches Douyin video/image posts; gets ID, description, author, publish time, cover, and engagement counts. |
-| `douyin_video` | Douyin | Reads a single Douyin video/image post's author, body, publish time, engagement data, media URLs, and music. |
-| `douyin_like` | Douyin | Sets a post to the desired liked/unliked state; confirm before calling; re-sending the same state doesn't toggle it back. |
-| `douyin_collect` | Douyin | Sets a post to the desired collected/uncollected state; confirm before calling; re-sending the same state doesn't toggle it back. |
-| `douyin_download` | Douyin | Streams a video/image post's media to a local dir; supports images only, video only, or all. |
-| `douyin_comments` | Douyin | Scrolls the post's actual comment stream and expands replies, deduping by comment ID; returns incremental comments within a time budget, with a resumable `session_id` if incomplete. |
-| `bilibili_search` | Bilibili | Searches videos sorted by general, plays, newest, danmaku, or favorites; returns title, author, duration, tags, stats, and canonical BV links. |
-| `bilibili_video` | Bilibili | Reads a BV/AV video's title, intro, author, publish time, engagement stats, tags, and all multipart info; supports `?p=N`. |
-| `bilibili_download_video` | Bilibili | Downloads the best compatible video+audio for a video or part; muxes losslessly to MP4 with FFmpeg, otherwise returns two tracks explicitly. |
-| `bilibili_download_audio` | Bilibili | Downloads only the best compatible audio track of a video or part, saved as a directly playable audio file. |
-| `x_search` | X | Searches X posts (top or latest) and gets author, body, publish time, engagement, media, and links; uses the current Chrome X login state. |
-| `x_post` | X | Reads a single X post's body, author, publish time, replies, retweets, likes, views, media, and external links. |
-| `reddit_search` | Reddit | Searches Reddit posts by relevance, hot, top, new, or comments; gets subreddit, author, score, comment count, and post link. |
-| `reddit_post` | Reddit | Reads a Reddit post's body/media and the comments already loaded on the page, with author, time, score, and depth. |
-| `google_search` | Google | Searches the web with Google; gets titles, URLs, sites, and snippets. |
-| `bing_search` | Bing | Searches the web with Bing; gets titles, target URLs, sites, and snippets. |
-| `sogou_search` | Sogou | Searches the web with Sogou; returns original site links, titles, sites, and snippets; excludes Sogou's own site nav and clearly-advertised results. |
-| `site_read_page` | Zhihu etc. | Continues reading paginated content for long answers/articles without revisiting the page. |
+| `browser_search` | Nine sources | Search a single `source` for a `keyword` and preserve native result fields. |
+| `site_video` | Douyin, Bilibili | Read post metadata or a specific Bilibili part by URL. |
+| `site_comments` | Xiaohongshu, Douyin | Collect comments and replies. Resume with `session_id`. |
+| `site_download` | Xiaohongshu, Douyin, Bilibili | Download media by URL and media type. |
+| `site_engagement` | Xiaohongshu, Douyin | Set like or collection state after confirmation. |
 
-### Tool groups (expose on demand)
+| Search source | Optional arguments |
+| --- | --- |
+| `google`, `bing`, `sogou`, `douyin` | `limit` defaults to 20 for Douyin and 10 elsewhere |
+| `x`, `reddit` | `limit` and `sort`. Default sort is `top` for X and `relevance` for Reddit. |
+| `xhs` | `page`, `sort`. For pages 2 and up, a temporary unfocused window scrolls one tab until the requested page number is observed. Results may overlap across queries. Deduplicate by `note_id`. |
+| `bilibili` | `page`, `order` |
+| `zhihu` | `search_type`, `offset`. The `answer` filter selects answers from one general page. Offsets and `has_more` refer to the original pages of 20 records. |
 
-All 42 tools in every request means every schema is re-sent each turn, and a one-line task
-still has to choose among dozens of tools. `BROWSER_MCP_TOOLSETS` exposes only the groups the
-current job needs:
+### Tool groups and compatibility
+
+With no group selection the compact catalog also accepts direct calls by original name.
+Legacy schemas load on first use. `x_post`, `xhs_note`, `zhihu_content` and `reddit_post`
+accept a session alongside the URL. Legacy Zhihu documents still use `site_read_page`.
+For clients that require discovery of every original name, use
+`browser-mcp serve --toolsets legacy` to list all 42 original tools. Reconnect after upgrading.
+
+Explicit group selections preserve their original names and scope. Excluded names cannot
+be called directly.
 
 ```bash
 BROWSER_MCP_TOOLSETS=core,search browser-mcp serve
@@ -442,20 +480,17 @@ browser-mcp serve --toolsets core,search
 
 | Group | Tools |
 | --- | --- |
-| `core` | the 12 general `browser_*` tools |
+| `core` | the 13 general `browser_*` tools, including structured reads for four sites |
 | `search` | `google_search`, `bing_search`, `sogou_search` |
 | `site` | `site_login_status`, `site_read_page` |
 | `zhihu` | `zhihu_search`, `zhihu_content`, `zhihu_invitations` |
-| `xhs` | the 8 Xiaohongshu tools |
+| `xhs` | the 7 Xiaohongshu tools |
 | `douyin` | the 6 Douyin tools |
 | `bilibili` | the 4 Bilibili tools |
 | `reddit` | `reddit_search`, `reddit_post` |
 | `x` | `x_search`, `x_post` |
 
-Unset keeps the previous behavior and registers all 42 tools. An unknown group fails at startup
-and lists the valid names.
-
-Selection is per connection: each client launches its own server and picks its own set.
+Groups apply per connection. Use `legacy` on its own. Unknown groups fail at startup.
 
 ### Examples
 

@@ -45,7 +45,7 @@ class AppSettings:
     data_dir: Path = DEFAULT_DATA_DIR
     extension_dir: Path = Path()
     log_level: int = logging.INFO
-    #: Tool groups this process exposes; ``None`` keeps every tool registered.
+    #: Tool groups this process exposes; ``None`` selects the compact catalog.
     toolsets: frozenset[str] | None = None
     #: Bring a managed Chrome window to the foreground before trusted mouse input.
     focus_before_input: bool = False
@@ -140,13 +140,15 @@ def parse_toolsets(raw: str | None) -> frozenset[str] | None:
     names = [part.strip().lower() for part in raw.split(",") if part.strip()]
     if not names:
         return None
+    if names == ["legacy"]:
+        return frozenset(TOOL_GROUP_NAMES)
     unknown = sorted(set(names) - set(TOOL_GROUP_NAMES))
     if unknown:
         known = ", ".join(TOOL_GROUP_NAMES)
         raise ValueError(
             "BROWSER_MCP_TOOLSETS contains unknown group(s): "
             + ", ".join(unknown)
-            + f"; known groups: {known}"
+            + f"; known groups: {known}, or legacy alone"
         )
     return frozenset(names)
 

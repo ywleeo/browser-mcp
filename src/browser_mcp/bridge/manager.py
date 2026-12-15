@@ -23,6 +23,7 @@ from browser_mcp.bridge.protocol import ConnectionMetadata, ExtensionHello
 from browser_mcp.bridge.registry import PortRegistry
 from browser_mcp.config import AppSettings
 from browser_mcp.models import (
+    BrowserActionStatus,
     BrowserCloseSessionResult,
     BrowserFetchPayload,
     BrowserPageState,
@@ -52,6 +53,11 @@ INTERACTION_ACTIONS: Final = frozenset(
 
 class BridgeRequestError(RuntimeError):
     """Raised when the authenticated extension rejects or drops one request."""
+
+    def __init__(self, message: str, action_status: BrowserActionStatus | None = None) -> None:
+        """Preserve input delivery status even if Chrome could not return a screenshot."""
+        super().__init__(message)
+        self.action_status = action_status
 
 
 class BridgeManager:
@@ -221,13 +227,19 @@ class BridgeManager:
         )
 
     async def fetch(self, request: BrowserReadRequest) -> BrowserFetchPayload:
-        """Load one URL through Chrome and validate the typed extension response."""
+        """Extract a new URL or existing session and validate the typed extension response."""
+        source = (
+            {"session": request.session}
+            if request.session is not None
+            else {"url": str(request.url)}
+        )
         data = await self._request(
             "browser.fetch",
             {
-                "url": str(request.url),
+                **source,
                 "extract": request.extract.value,
                 "wait_ms": request.wait_ms,
+                **({"wait_for": request.wait_for.model_dump()} if request.wait_for else {}),
             },
             timeout_seconds=FETCH_TIMEOUT_SECONDS,
         )
@@ -408,18 +420,35 @@ class BridgeManager:
             and self._settings.focus_before_input
         ):
             payload["focus_before_input"] = True
+        click_status = None
         try:
             async with self._send_lock:
-                if message_type == "browser.interact":
+                if (
+                    message_type == "browser.interact"
+                    or (message_type == "browser.fetch" and "session" in args)
+                    or message_type == "xhs.mutate"
+                ):
                     payload["deadline_ms"] = int((time() + timeout_seconds) * 1000)
+                if message_type == "browser.interact" and action == "click":
+                    click_status = BrowserActionStatus(
+                        input="unknown",
+                        condition="not_checked" if args.get("wait_for") else "not_requested",
+                        action_id=cast("str | None", args.get("action_id")),
+                    )
                 await connection.send(json.dumps(payload))
             return await asyncio.wait_for(future, timeout_seconds)
         except ConnectionClosed as error:
-            raise BridgeRequestError("extension connection closed while sending request") from error
+            raise BridgeRequestError(
+                "extension connection closed while sending request", click_status
+            ) from error
         except TimeoutError as error:
             raise BridgeRequestError(
-                f"timed out after {timeout_seconds:g}s waiting for extension reply"
+                f"timed out after {timeout_seconds:g}s waiting for extension reply", click_status
             ) from error
+        except BridgeRequestError as error:
+            if click_status is not None and error.action_status is None:
+                raise BridgeRequestError(str(error), click_status) from error
+            raise
         finally:
             self._pending_requests.pop(request_id, None)
 
@@ -433,8 +462,16 @@ class BridgeManager:
             return
         if message.get("ok") is not True:
             error = message.get("error")
+            action_status = None
+            if message.get("action_status") is not None:
+                try:
+                    action_status = BrowserActionStatus.model_validate(message["action_status"])
+                except ValidationError:
+                    LOGGER.warning("bridge.invalid_action_status")
             future.set_exception(
-                BridgeRequestError(error if isinstance(error, str) else "unknown extension error")
+                BridgeRequestError(
+                    error if isinstance(error, str) else "unknown extension error", action_status
+                )
             )
             return
         data = message.get("data")

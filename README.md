@@ -243,17 +243,13 @@ Agent 不需要猜测项目路径。调用 `browser_status` 后，直接使用�
 扩展没有申请 `cookies` 权限。登录态只由目标页面在当前 Chrome Profile 内正常使用，Cookie
 不会通过 MCP 工具结果返回。
 
-知乎、小红书、抖音、X 和 Reddit 工具会在执行任务前检查当前 Chrome Profile 的平台登录状态：
-
-- 已登录：继续执行请求。
-- 未登录：停止任务并返回对应平台的登录地址，客户端会提示用户先登录。
-- 无法确认：停止任务，避免在登录状态不明确时继续访问目标内容。
-
-登录状态不做缓存。用户在 Chrome 中完成登录后，可以直接重试原来的请求。
+需要登录的站点操作使用当前 Chrome Profile。X 和 Reddit 搜索以及部分旧版帖子读取优先从目标页面
+判断登录态，证据不足时才检查首页。登录状态不缓存。若收到登录提示，请在 Chrome 登录后再重试。
+`browser_read(session=...)` 只读取已打开的页面，不另开首页检查登录。
 
 ### 媒体下载
 
-`xhs_download` 和 `douyin_download` 支持以下通用参数：
+`site_download` 按作品网址选择适配器。小红书和抖音支持以下参数。
 
 - `media`：选择 `images`、`video` 或 `all`。
 - `output_dir`：可选的绝对目录；省略时保存到 Browser MCP 数据目录下的 `downloads`。
@@ -264,14 +260,26 @@ Agent 不需要猜测项目路径。调用 `browser_status` 后，直接使用�
 白名单、公共地址、逐跳重定向和响应媒体类型校验。文件使用 `.part` 临时文件流式写入，
 完成后原子落盘；结果包含最终路径、字节数、Content-Type 和 SHA-256。
 
-`bilibili_download_video` 与 `bilibili_download_audio` 使用同样的绝对目录、覆盖策略和大小
-限制。B 站通常返回分离的 DASH 视频/音频轨：视频工具在系统可用 `ffmpeg` 时以 stream copy
-无损合并为 MP4；找不到 `ffmpeg` 时返回两个独立轨道文件，不伪装成完整视频。纯音频工具
-只保存兼容性最高的音轨。分 P 视频可在 URL 中传入 `?p=N` 指定页面。
+B 站使用 `site_download(url=..., media="video")` 下载视频和音频，用 `media="audio"` 只下载音频。
+默认的 `all` 与 `video` 相同，单文件上限默认为 2048 MiB。用 `?p=N` 选择分 P。
+有 FFmpeg 时会无损合并 DASH 轨道为 MP4，否则返回两个独立文件。
 
 ### 评论完整性与断点续抓
 
-`xhs_comments` 与 `douyin_comments` 会滚动作评论流、展开回复，并观察页面自身发起的签名分页
+`site_comments` 默认展开回复。传入 `expand_replies=false` 只滚动评论区，仍保留页面直接返回的内嵌回复。
+续抓时沿用相同的选项。`complete` 表示所选范围已完成。
+
+**弹窗现场与续抓**
+
+抖音和小红书的评论采集检测到遮挡时，会随当前批次返回一张 MCP 图片。新旧工具共用这一行为。
+AI 应读取图片并向用户报告可见提示、受影响的步骤和剩余工作，同时继续处理不受影响的部分。
+截图可能包含账号或评论内容，仅随工具响应发送给调用方，扩展不会把图片写入日志或会话存储。
+
+- `overlay.status="cleared"` 表示遮挡在短暂等待后消失，采集已在原标签继续。
+- `blocked_reason="page_overlay"` 表示遮挡仍在。保留已返回的数据，遇到登录、验证或授权时请用户在 Chrome 处理。解除后使用原 URL、选项和 `session_id` 续抓，避免重复点击或循环重开页面。
+- `overlay.screenshot_available=false` 表示没有现场图片。AI 应说明限制，避免猜测弹窗类型。
+
+`site_comments` 会滚动小红书或抖音作品的评论流、展开回复，并观察页面自身发起的签名分页
 请求。结果中的 `complete` 表示已观察到所有已发现评论流的终止页；`limit_reached` 表示因
 `max_comments` 截断；`pages_fetched` 和 `scrolls` 可用于诊断采集过程。
 
@@ -281,7 +289,7 @@ Agent 不需要猜测项目路径。调用 `browser_status` 后，直接使用�
 继续，不重复已抓过的评论：
 
 - `budget_exhausted` 表示本次是预算到点收尾，数据完整可用，只是还没抓完；
-- `session_id` 非空即可续抓，为空表示已经结束（抓完、达到上限或流已到底）；
+- `session_id` 非空且没有页面遮挡时可以续抓，为空表示已经结束（抓完、达到上限或流已到底）；
 - `collected_total` 是该会话累计已收集的评论数，配合 `total` 可判断进度；
 - 每次返回的 `items` 只包含**本次新增**的评论，调用方自行合并。
 
@@ -291,12 +299,10 @@ Agent 不需要猜测项目路径。调用 `browser_status` 后，直接使用�
 
 ### 点赞与收藏
 
-`xhs_like`、`xhs_collect`、`douyin_like`、`douyin_collect` 接受作品 `url` 和期望状态
-`enabled`（默认 `true`）。工具先读取当前页面状态，只有状态不一致时才点击一次，随后只轮询
-验证结果；重复传入同一状态不会反向取消。传入 `enabled=false` 可取消点赞或收藏。
-
-这四个工具会修改当前 Chrome Profile 对应账号的外部状态。MCP 客户端必须在每次调用前立即
-取得用户明确确认；工具不会把一次未能验证的点击自动重试。
+`site_engagement` 必须传入作品 `url`、`action`（`like` 或 `collect`）和目标状态 `enabled`。
+`false` 表示取消。小红书可传入已有 `session`。抖音仅支持 URL，传会话会直接报错。
+此工具会修改账号状态，调用前必须取得用户明确确认。目标状态已满足时跳过点击。
+点击发出后若结果未确认，请继续观察，避免重复点击。
 
 ### 扩展排错
 
@@ -342,14 +348,49 @@ Chrome 窗口切到前台，可能打断你正在使用的应用。扩展只能�
 也可以调用 `browser_close_session(session="form")` 立即关闭受管标签页。会话关闭后，
 带上 URL 和原会话名重新打开，然后使用新截图。页面可以并行加载，需要焦点的输入会依次执行。
 
+在同一会话中滚动或展开内容后，调用 `browser_read(session="form", extract="text")`
+可以直接读取当前页面。`session` 和 `url` 二选一。会话读取和同一标签页上的操作共用队列，并返回
+可用 `browser_read_page` 分页的不可变快照。会话读取默认没有额外的固定等待，可用 `wait_ms` 指定。
+XHR 采集仍需传 `url`，以便在导航前开始监听。
+
+Chrome 扩展的 Service Worker 控制台会记录 `browser tab` 生命周期和 `browser operation` 阶段耗时。
+可以用请求 ID 和标签页 ID 串起请求及其操作。MCP 服务日志另有正文提取和快照保存耗时。
+
+### 条件等待和点击确认
+
+交互工具可传入 `wait_for={"kind":"text_visible","value":"提交成功"}`。支持当前页面的可见文本、
+可见 CSS 选择器（`selector_visible`）、可见且已启用的 CSS 选择器（`selector_enabled`）和已提交 URL
+中的子串（`url_contains`）。DOM 条件检查主文档。有 `wait_for` 时，`wait_ms` 是条件等待上限，
+条件成立就继续返回页面状态。点击前条件已成立会返回 `already_matched` 并跳过点击。
+
+点击返回的 `action_status.input` 报告 Chrome 输入状态（`not_sent`、`sent` 或 `unknown`），
+`action_status.condition` 报告页面条件结果。`input=sent`、`condition=timed_out` 表示点击已发出，
+还未观察到预期结果。用同一 `session` 和 `wait_for` 调用 `browser_snapshot` 继续观察。
+
+提交等操作可以传稳定的 `action_id`。同一标签页最近 32 次有记录的点击里，重复 ID 或完全相同的
+条件点击只继续观察，返回 `replayed=true`。用新的 ID 发起确实需要再次执行的动作。
+
 ### MCP 能力
 
 这些工具由支持 MCP 的客户端自动调用。日常使用时直接描述目标即可，不需要手动填写接口参数。
 
+普通页面优先使用 `browser_snapshot`、`browser_read` 和通用操作工具。X 帖子、小红书笔记、
+知乎问题、回答和文章，以及 Reddit 帖子都可以通过 `browser_read(session="post", extract="structured")`
+在原标签页读取，以可分页的 JSON 文本返回。也可以直接传入内容的 `url`。
+
+默认列出 **21 个工具**。结构化读取通过 `browser_read_page` 续读，拼接所有 `content` 后再解析 JSON。
+Reddit 的 `max_comments` 可设为 0–100，默认最多取 20 条已经渲染的评论。
+
+```python
+browser_search(source="x", keyword="OpenAI", sort="latest", limit=5)
+browser_search(source="zhihu", keyword="人工智能", search_type="answer")
+browser_read(session="post", extract="structured")
+```
+
 | 工具 | 适用范围 | 能做什么 |
 | --- | --- | --- |
 | `browser_status` | 连接检查 | 检查 MCP server 与 Chrome 扩展是否连接，并返回服务版本、安装模式、源码 commit 及可直接执行的升级命令。 |
-| `browser_read` | 通用网页 | 使用真实 Chrome 打开网页，读取文章正文、页面可见文本、JavaScript 渲染内容及页面请求返回的数据；也能利用当前 Chrome 的网站登录状态。 |
+| `browser_read` | 通用网页 | 读取 `url` 或 `session` 当前页。支持正文、可见文本、渲染后的 HTML，以及 X、小红书、知乎和 Reddit 的结构化 JSON。XHR 采集使用 `url`。 |
 | `browser_read_page` | 通用网页 | 当网页内容较长时继续读取后续内容，并保持与首次读取相同的页面快照。 |
 | `browser_snapshot` | 网页操作 | 在共享当前登录态的后台 Chrome 窗口中打开网页，不切走用户当前页面；向 Agent 返回当前视口截图、可见文字以及带编号的按钮、链接、输入框等可操作元素。未提供网址时，可以观察当前页面。 |
 | `browser_close_session` | 网页操作 | 关闭指定会话的受管标签页，释放一个位置。 |
@@ -362,39 +403,30 @@ Chrome 窗口切到前台，可能打断你正在使用的应用。扩展只能�
 | `browser_select` | 网页操作 | 在网页原生下拉选择框中选择选项，并返回选择后的页面状态。 |
 | `browser_upload` | 网页操作 | 把本地文件直接写入网页的文件输入框，并返回上传后的页面状态。Chrome 自己读取路径，因此不会弹出系统文件选择框，也不需要操作它——**永远不要为了上传去点上传按钮**，那会弹出系统对话框，任何浏览器工具都关不掉也填不了。多数上传按钮把真正的 `input[type=file]` 藏了起来，这类元素不会出现在 `browser_snapshot` 中，所以先不传 `element_id` 直接调用：页面只有一个文件输入框时自动选中；有多个时报错会列出每个候选的序号、accept 限制与邻近文字，据此带 `index` 重试。当页面上还没有文件输入框（上传控件点击时才用 JS 创建），或想把查找范围限定到某个可见的上传按钮时，再传 `element_id`：此时会在拦截文件选择框的前提下点击该控件，系统对话框不会出现，Chrome 会直接交出那个刚被创建的输入框。路径必须是可读的普通文件，凭据目录与敏感 dotfile 会被拒绝。 |
 | `site_login_status` | 登录检查 | 查看当前 Chrome Profile 是否已登录知乎、小红书、抖音、X 或 Reddit；只检查会话状态，不执行平台任务，也不会返回 Cookie。 |
-| `zhihu_search` | 知乎 | 搜索知乎的综合内容、回答、文章或问题，获取标题、作者、摘要、互动数据和原始链接。 |
-| `zhihu_content` | 知乎 | 读取知乎问题、回答或专栏文章的正文，适合总结内容、提取观点或继续分析。 |
 | `zhihu_invitations` | 知乎 | 查看当前登录账号收到的邀请回答，了解邀请人、相关问题、邀请时间和来源。 |
-| `xhs_search` | 小红书 | 搜索小红书笔记，并按综合、最新或最热查看标题、作者、封面及互动信息。 |
-| `xhs_note` | 小红书 | 读取单篇图文或视频笔记的标题、正文、作者、发布时间、互动数据及图片或视频地址。 |
-| `xhs_like` | 小红书 | 将单篇笔记设置为期望的点赞/未点赞状态；调用前必须确认，重复调用同一状态不会反向取消。 |
-| `xhs_collect` | 小红书 | 将单篇笔记设置为期望的收藏/未收藏状态；调用前必须确认，重复调用同一状态不会反向取消。 |
-| `xhs_download` | 小红书 | 将单篇笔记的图片、视频或全部媒体流式下载到本地目录；默认使用 Browser MCP 数据目录下的 `downloads`，也可指定绝对路径。 |
-| `xhs_comments` | 小红书 | 滚动笔记自身的评论流并展开回复，按评论 ID 去重获取评论与子评论；在时间预算内返回已抓到的增量评论，未抓完时给出可续抓的 `session_id`。 |
 | `xhs_user_notes` | 小红书 | 获取当前登录账号或指定账号发布的笔记列表；可连续收集多页并去重，查看标题、发布时间、封面、点赞数、置顶状态和笔记链接。 |
-| `douyin_search` | 抖音 | 搜索抖音视频或图文作品，获取作品 ID、描述、作者、发布时间、封面及点赞、评论、收藏和分享数据。 |
-| `douyin_video` | 抖音 | 读取单个抖音视频或图文作品的作者、正文、发布时间、互动数据、媒体地址和音乐信息。 |
-| `douyin_like` | 抖音 | 将单个作品设置为期望的点赞/未点赞状态；调用前必须确认，重复调用同一状态不会反向取消。 |
-| `douyin_collect` | 抖音 | 将单个作品设置为期望的收藏/未收藏状态；调用前必须确认，重复调用同一状态不会反向取消。 |
-| `douyin_download` | 抖音 | 将单个视频或图文作品的媒体流式下载到本地目录；支持只选图片、只选视频或全部媒体。 |
-| `douyin_comments` | 抖音 | 滚动作品实际评论流并展开回复，按评论 ID 去重获取评论与子评论；在时间预算内返回已抓到的增量评论，未抓完时给出可续抓的 `session_id`。 |
-| `bilibili_search` | B 站 | 搜索视频并按综合、播放量、最新、弹幕量或收藏量排序，返回标题、作者、时长、标签、统计数据和规范 BV 链接。 |
-| `bilibili_video` | B 站 | 读取 BV/AV 视频的标题、简介、作者、发布时间、互动统计、标签和全部分 P 信息；支持用 `?p=N` 选择分 P。 |
-| `bilibili_download_video` | B 站 | 下载指定视频或分 P 的最佳兼容画面和音频；有 FFmpeg 时无损合并为 MP4，否则明确返回两个轨道。 |
-| `bilibili_download_audio` | B 站 | 只下载指定视频或分 P 的最佳兼容音轨，保存为可直接识别的音频文件。 |
-| `x_search` | X | 搜索 X 上的帖子，可查看热门或最新结果，并获取作者、正文、发布时间、互动数据、媒体和链接。使用当前 Chrome 的 X 登录状态。 |
-| `x_post` | X | 读取单条 X 帖子的正文、作者、发布时间、回复数、转发数、点赞数、浏览数、媒体和外部链接。 |
-| `reddit_search` | Reddit | 搜索 Reddit 帖子，可按相关性、热门、最高票、最新或评论数排序，查看社区、作者、票数、评论数和帖子链接。 |
-| `reddit_post` | Reddit | 读取 Reddit 帖子的正文或媒体信息，并获取页面中已经加载的评论及其作者、时间、得分和层级。 |
-| `google_search` | Google | 使用 Google 搜索网页，获取标题、目标网址、站点和内容摘要。 |
-| `bing_search` | 必应 | 使用必应搜索网页，获取标题、目标网址、站点和内容摘要。 |
-| `sogou_search` | 搜狗 | 使用搜狗搜索网页，返回原始网站链接、标题、站点和摘要；排除搜狗站内导航及带有明确广告标识的结果。 |
-| `site_read_page` | 知乎等平台 | 当平台内容较长时继续读取后续内容，不重新访问目标页面，适合完整获取长回答或长文章。 |
+| `browser_search` | 九个搜索来源 | 必填 `source`、`keyword`。每次查询一个来源，保留原有结果字段。 |
+| `site_video` | 抖音、B 站 | 根据 URL 读取作品信息，支持 B 站分 P。 |
+| `site_comments` | 小红书、抖音 | 采集评论和回复，用 `session_id` 续抓增量。 |
+| `site_download` | 小红书、抖音、B 站 | 按 URL 和媒体类型下载。 |
+| `site_engagement` | 小红书、抖音 | 用户确认后设置点赞或收藏状态。 |
 
-### 工具分组（按需暴露）
+| 搜索来源 `source` | 可选参数 |
+| --- | --- |
+| `google`、`bing`、`sogou`、`douyin` | `limit`，抖音默认 20，其他默认 10 |
+| `x`、`reddit` | `limit`、`sort`，分别默认 `top` 和 `relevance` |
+| `xhs` | `page`、`sort`。从第 2 页开始会打开临时非聚焦窗口，在同一标签内滚动至指定页并核对实际请求页码。搜索结果可能跨页重合，可用 `note_id` 去重。 |
+| `bilibili` | `page`、`order` |
+| `zhihu` | `search_type`、`offset`。选择 `answer` 会从单页综合结果筛出回答，`has_more` 和偏移量对应原始页，每页 20 条。 |
 
-42 个工具全塞给客户端，每次请求都要重发全部 schema，小任务也要在几十个工具里挑。用
-`BROWSER_MCP_TOOLSETS` 只暴露当前场景需要的那组：
+### 工具分组与旧版兼容
+
+不设置分组时使用精简列表。旧名称仍可直接调用，首次调用才生成对应的参数校验模型。
+旧版 `x_post`、`xhs_note`、`zhihu_content`、`reddit_post` 可同时传 URL 和会话，
+旧版知乎正文仍由 `site_read_page` 续读。只接受已列出工具的旧客户端可以用
+`browser-mcp serve --toolsets legacy` 恢复原来的 42 个工具。更新后重连 MCP 客户端以刷新列表。
+
+显式选择分组会保留原有名称和范围，未选中的旧名称也不能直接调用。
 
 ```bash
 BROWSER_MCP_TOOLSETS=core,search browser-mcp serve
@@ -404,20 +436,17 @@ browser-mcp serve --toolsets core,search
 
 | 分组 | 包含的工具 |
 | --- | --- |
-| `core` | `browser_*` 共 12 个通用浏览与操作工具 |
+| `core` | `browser_*` 共 13 个通用浏览与操作工具，支持四个站点的结构化读取 |
 | `search` | `google_search`、`bing_search`、`sogou_search` |
 | `site` | `site_login_status`、`site_read_page` |
 | `zhihu` | `zhihu_search`、`zhihu_content`、`zhihu_invitations` |
-| `xhs` | 小红书 8 个工具 |
+| `xhs` | 小红书 7 个工具 |
 | `douyin` | 抖音 6 个工具 |
 | `bilibili` | B 站 4 个工具 |
 | `reddit` | `reddit_search`、`reddit_post` |
 | `x` | `x_search`、`x_post` |
 
-不设置时保持原样，注册全部 42 个工具。写错分组名会在启动时报错并列出可用分组。
-
-按连接生效：每个客户端拉起自己的 server，各选各的组合。想留全部工具但按需加载，选
-`all`（即不设置），让客户端自己控制加载。
+分组按连接生效。`legacy` 只能单独使用。写错分组名会在启动时报错。
 
 ### 使用示例
 

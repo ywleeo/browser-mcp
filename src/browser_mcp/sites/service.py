@@ -6,9 +6,18 @@ from datetime import datetime, time
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from pydantic import HttpUrl
+
 from browser_mcp.application import BrowserService
 from browser_mcp.config import DEFAULT_DATA_DIR
-from browser_mcp.models import BrowserFetchPayload, BrowserReadRequest, ExtractMode
+from browser_mcp.models import (
+    BrowserFetchPayload,
+    BrowserPageCondition,
+    BrowserReadRequest,
+    BrowserReadResult,
+    BrowserSessionName,
+    ExtractMode,
+)
 from browser_mcp.sites.auth import (
     login_probe_url,
     parse_site_login_status,
@@ -36,6 +45,7 @@ from browser_mcp.sites.models import (
     BilibiliSearchResult,
     BilibiliVideoRequest,
     BilibiliVideoResult,
+    CommentRequest,
     DouyinCommentsRequest,
     DouyinCommentsResult,
     DouyinDownloadRequest,
@@ -49,10 +59,12 @@ from browser_mcp.sites.models import (
     RedditPostResult,
     RedditSearchRequest,
     RedditSearchResult,
+    SiteDocumentContent,
     SiteDocumentResult,
     SiteEngagementAction,
     SiteEngagementRequest,
     SiteEngagementResult,
+    SiteLoginState,
     SiteLoginStatus,
     SitePageRequest,
     SitePlatform,
@@ -77,8 +89,8 @@ from browser_mcp.sites.models import (
     ZhihuSearchRequest,
     ZhihuSearchResult,
 )
+from browser_mcp.sites.posts import normalize_post, post_identity
 from browser_mcp.sites.reddit import (
-    parse_reddit_post,
     parse_reddit_post_url,
     parse_reddit_search,
 )
@@ -88,7 +100,7 @@ from browser_mcp.sites.search_engines import (
     parse_sogou_search,
 )
 from browser_mcp.sites.snapshot import SiteSnapshotStore
-from browser_mcp.sites.x import parse_x_post, parse_x_post_url, parse_x_search
+from browser_mcp.sites.x import parse_x_post_url, parse_x_search
 from browser_mcp.sites.xhs import (
     parse_xhs_note_url,
     shape_xhs_comments,
@@ -99,7 +111,6 @@ from browser_mcp.sites.xhs import (
 from browser_mcp.sites.zhihu import (
     classify_zhihu_url,
     map_zhihu_search_type,
-    parse_zhihu_content,
     parse_zhihu_invitations,
     parse_zhihu_search,
 )
@@ -148,29 +159,19 @@ class SiteService:
         )
         return parse_zhihu_search(raw, request)
 
-    async def zhihu_content(self, request: ZhihuContentRequest) -> SiteDocumentResult:
+    async def zhihu_content(
+        self, request: ZhihuContentRequest, session: BrowserSessionName | None = None
+    ) -> SiteDocumentResult:
         """Read and snapshot a Zhihu question, answer, or article SSR document."""
         url = str(request.url)
-        page = classify_zhihu_url(url)
-        await self._require_login(SitePlatform.ZHIHU)
-        payload = await self._browser.fetch_payload(
-            BrowserReadRequest(
-                url=request.url,
-                extract=ExtractMode.RAW,
-                wait_ms=500,
-                max_chars=request.max_chars,
-            )
-        )
-        final_page = classify_zhihu_url(payload.final_url)
-        if final_page != page:
-            raise ValueError(
-                "Zhihu redirected to a different content identity; refusing to parse mutable target"
-            )
-        document = parse_zhihu_content(payload.html, final_page)
+        classify_zhihu_url(url)
+        payload = await self._post_payload(request.url, session, SitePlatform.ZHIHU)
+        document = normalize_post(payload, url)
+        assert isinstance(document, SiteDocumentContent)
         return await self._snapshots.create(
-            platform="zhihu",
+            platform=document.platform,
             kind=document.kind,
-            url=payload.final_url,
+            url=document.url,
             title=document.title,
             content=document.content,
             max_chars=request.max_chars,
@@ -271,9 +272,16 @@ class SiteService:
         )
         return shape_xhs_search(raw, request)
 
-    async def xhs_note(self, request: XhsNoteRequest) -> XhsNoteResult:
+    async def xhs_note(
+        self, request: XhsNoteRequest, session: BrowserSessionName | None = None
+    ) -> XhsNoteResult:
         """Fetch one Xiaohongshu note with its signed URL parameters and normalize it."""
-        identity = parse_xhs_note_url(str(request.url))
+        url = str(request.url)
+        identity = parse_xhs_note_url(url)
+        if session is not None:
+            post = normalize_post(await self._structured_session(session), url)
+            assert isinstance(post, XhsNoteResult)
+            return post
         await self._require_login(SitePlatform.XHS)
         raw = await self._browser.gateway.request(
             "xhs.fetch",
@@ -287,22 +295,35 @@ class SiteService:
         )
         return shape_xhs_note(raw, identity)
 
-    async def xhs_like(self, request: SiteEngagementRequest) -> SiteEngagementResult:
+    async def xhs_like(
+        self, request: SiteEngagementRequest, session: BrowserSessionName | None = None
+    ) -> SiteEngagementResult:
         """Set and verify the desired like state for one Xiaohongshu note."""
-        return await self._xhs_engagement(request, SiteEngagementAction.LIKE)
+        return await self._xhs_engagement(request, SiteEngagementAction.LIKE, session)
 
-    async def xhs_collect(self, request: SiteEngagementRequest) -> SiteEngagementResult:
+    async def xhs_collect(
+        self, request: SiteEngagementRequest, session: BrowserSessionName | None = None
+    ) -> SiteEngagementResult:
         """Set and verify the desired collection state for one Xiaohongshu note."""
-        return await self._xhs_engagement(request, SiteEngagementAction.COLLECT)
+        return await self._xhs_engagement(request, SiteEngagementAction.COLLECT, session)
 
     async def _xhs_engagement(
         self,
         request: SiteEngagementRequest,
         action: SiteEngagementAction,
+        session: BrowserSessionName | None,
     ) -> SiteEngagementResult:
         """Dispatch one idempotent Xiaohongshu account mutation and validate its identity."""
         identity = parse_xhs_note_url(str(request.url))
-        await self._require_login(SitePlatform.XHS)
+        if session is None:
+            await self._require_login(SitePlatform.XHS)
+        else:
+            payload = await self._browser.fetch_payload(
+                BrowserReadRequest(session=session, extract=ExtractMode.RAW)
+            )
+            if post_identity(payload.final_url) != (SitePlatform.XHS, identity.note_id):
+                raise ValueError("open the requested Xiaohongshu note in this session first")
+            await self._require_rendered_login(SitePlatform.XHS, payload)
         raw = await self._browser.gateway.request(
             "xhs.mutate",
             action.value,
@@ -311,6 +332,7 @@ class SiteService:
                 "xsecToken": identity.xsec_token,
                 "xsecSource": identity.xsec_source,
                 "enabled": request.enabled,
+                **({"session": session} if session is not None else {}),
             },
             timeout_seconds=45.0,
         )
@@ -342,22 +364,36 @@ class SiteService:
             max_file_bytes=request.max_file_mb * 1_048_576,
         )
 
+    async def _comment_pages(
+        self, platform: SitePlatform, request: CommentRequest, target: dict[str, str]
+    ) -> dict[str, object]:
+        """Probe login only on open. The extension binds each resume to its port and post."""
+        if not request.session_id:
+            await self._require_login(platform)
+        return await self._browser.gateway.request(
+            f"{platform.value}.fetch",
+            "comments",
+            {
+                **target,
+                "maxComments": request.max_comments,
+                "budgetMs": round(request.time_budget_seconds * 1000),
+                "sessionId": request.session_id or "",
+                **({} if request.expand_replies else {"expandReplies": False}),
+            },
+            timeout_seconds=_collection_timeout(request.time_budget_seconds),
+        )
+
     async def xhs_comments(self, request: XhsCommentsRequest) -> XhsCommentsResult:
         """Collect comments by scrolling the note's own stream and expanding replies."""
         identity = parse_xhs_note_url(str(request.url))
-        await self._require_login(SitePlatform.XHS)
-        raw = await self._browser.gateway.request(
-            "xhs.fetch",
-            "comments",
+        raw = await self._comment_pages(
+            SitePlatform.XHS,
+            request,
             {
                 "noteId": identity.note_id,
                 "xsecToken": identity.xsec_token,
                 "xsecSource": identity.xsec_source,
-                "maxComments": request.max_comments,
-                "budgetMs": round(request.time_budget_seconds * 1000),
-                "sessionId": request.session_id or "",
             },
-            timeout_seconds=_collection_timeout(request.time_budget_seconds),
         )
         return shape_xhs_comments(raw, identity, request)
 
@@ -467,18 +503,10 @@ class SiteService:
     async def douyin_comments(self, request: DouyinCommentsRequest) -> DouyinCommentsResult:
         """Collect Douyin root comments and expanded replies from the post comment stream."""
         identity = parse_douyin_aweme_url(str(request.url))
-        await self._require_login(SitePlatform.DOUYIN)
-        raw = await self._browser.gateway.request(
-            "douyin.fetch",
-            "comments",
-            {
-                "awemeId": identity.aweme_id,
-                "pageKind": identity.page_kind,
-                "maxComments": request.max_comments,
-                "budgetMs": round(request.time_budget_seconds * 1000),
-                "sessionId": request.session_id or "",
-            },
-            timeout_seconds=_collection_timeout(request.time_budget_seconds),
+        raw = await self._comment_pages(
+            SitePlatform.DOUYIN,
+            request,
+            {"awemeId": identity.aweme_id, "pageKind": identity.page_kind},
         )
         return shape_douyin_comments(raw, identity, request)
 
@@ -508,27 +536,29 @@ class SiteService:
     async def google_search(self, request: WebSearchRequest) -> WebSearchResult:
         """Search Google through rendered Chrome results."""
         payload = await self._search_payload(
-            f"https://www.google.com/search?{urlencode({'q': request.keyword.strip()})}"
+            f"https://www.google.com/search?{urlencode({'q': request.keyword.strip()})}",
+            "a[href] h3",
         )
         return parse_google_search(payload.html, request)
 
     async def bing_search(self, request: WebSearchRequest) -> WebSearchResult:
         """Search Bing through rendered Chrome results."""
         payload = await self._search_payload(
-            f"https://cn.bing.com/search?{urlencode({'q': request.keyword.strip()})}"
+            f"https://cn.bing.com/search?{urlencode({'q': request.keyword.strip()})}",
+            "li.b_algo h2 a[href]",
         )
         return parse_bing_search(payload.html, request)
 
     async def sogou_search(self, request: WebSearchRequest) -> WebSearchResult:
         """Search Sogou through rendered Chrome results."""
         payload = await self._search_payload(
-            f"https://www.sogou.com/web?{urlencode({'query': request.keyword.strip()})}"
+            f"https://www.sogou.com/web?{urlencode({'query': request.keyword.strip()})}",
+            ".vrwrap h3 a[href], .rb h3 a[href]",
         )
         return parse_sogou_search(payload.html, request)
 
     async def x_search(self, request: XSearchRequest) -> XSearchResult:
         """Search the selected X timeline through the current Chrome session."""
-        await self._require_login(SitePlatform.X)
         filter_name = "live" if request.sort.value == "latest" else "top"
         query = urlencode(
             {
@@ -537,22 +567,70 @@ class SiteService:
                 "f": filter_name,
             }
         )
-        payload = await self._search_payload(f"https://x.com/search?{query}")
+        payload = await self._search_payload(
+            f"https://x.com/search?{query}",
+            'article[data-testid="tweet"] time, [data-testid="loginButton"]',
+        )
+        await self._require_rendered_login(SitePlatform.X, payload)
         return parse_x_search(payload.html, request)
 
-    async def x_post(self, request: XPostRequest) -> XPostResult:
+    async def x_post(
+        self, request: XPostRequest, session: BrowserSessionName | None = None
+    ) -> XPostResult:
         """Read one exact X status page and normalize its requested post."""
-        identity = parse_x_post_url(str(request.url))
-        await self._require_login(SitePlatform.X)
-        payload = await self._search_payload(str(request.url))
-        final_identity = parse_x_post_url(payload.final_url)
-        if final_identity.post_id != identity.post_id:
-            raise ValueError("X redirected to a different post identity")
-        return parse_x_post(payload.html, identity)
+        url = str(request.url)
+        parse_x_post_url(url)
+        payload = await self._post_payload(request.url, session, SitePlatform.X)
+        post = normalize_post(payload, url)
+        assert isinstance(post, XPostResult)
+        return post
+
+    async def _structured_session(self, session: BrowserSessionName) -> BrowserFetchPayload:
+        """Read a supported site post from its existing tab without navigation."""
+        return await self._browser.fetch_payload(
+            BrowserReadRequest(session=session, extract=ExtractMode.STRUCTURED)
+        )
+
+    async def _post_payload(
+        self, url: HttpUrl, session: BrowserSessionName | None, platform: SitePlatform
+    ) -> BrowserFetchPayload:
+        """Read the open session or check login on the requested post before probing home."""
+        if session is not None:
+            return await self._structured_session(session)
+        payload = await self._browser.fetch_payload(
+            BrowserReadRequest(url=url, extract=ExtractMode.STRUCTURED)
+        )
+        await self._require_rendered_login(platform, payload)
+        return payload
+
+    async def _require_rendered_login(
+        self, platform: SitePlatform, payload: BrowserFetchPayload
+    ) -> None:
+        """Reuse destination evidence before spending a separate request on a login probe."""
+        login = parse_site_login_status(platform, payload.html, payload.final_url)
+        if login.state is SiteLoginState.UNKNOWN:
+            await self._require_login(platform)
+        else:
+            require_site_login(login)
+
+    async def read_structured_post(
+        self, request: BrowserReadRequest, *, max_comments: int | None = None
+    ) -> BrowserReadResult:
+        """Return compact JSON through the browser_read pagination contract."""
+        url = str(request.url) if request.url is not None else None
+        if url is not None:
+            platform, _ = post_identity(url)
+            if max_comments is not None and platform is not SitePlatform.REDDIT:
+                raise ValueError("max_comments is only supported for Reddit posts")
+
+        def serialize(payload: BrowserFetchPayload) -> str:
+            """Normalize once and avoid spending snapshot pages on indentation."""
+            return normalize_post(payload, url, max_comments=max_comments).model_dump_json()
+
+        return await self._browser.read(request, normalize=serialize)
 
     async def reddit_search(self, request: RedditSearchRequest) -> RedditSearchResult:
         """Search Reddit posts through the rendered web interface."""
-        await self._require_login(SitePlatform.REDDIT)
         query = urlencode(
             {
                 "q": request.keyword.strip(),
@@ -560,17 +638,23 @@ class SiteService:
                 "type": "posts",
             }
         )
-        payload = await self._search_payload(f"https://www.reddit.com/search/?{query}")
+        payload = await self._search_payload(
+            f"https://www.reddit.com/search/?{query}",
+            '[data-testid="search-post-unit"] a[data-testid="post-title-text"][href]',
+        )
+        await self._require_rendered_login(SitePlatform.REDDIT, payload)
         return parse_reddit_search(payload.html, request)
 
-    async def reddit_post(self, request: RedditPostRequest) -> RedditPostResult:
+    async def reddit_post(
+        self, request: RedditPostRequest, session: BrowserSessionName | None = None
+    ) -> RedditPostResult:
         """Read one exact Reddit post and a bounded set of rendered comments."""
-        post_id = parse_reddit_post_url(str(request.url))
-        await self._require_login(SitePlatform.REDDIT)
-        payload = await self._search_payload(str(request.url))
-        if parse_reddit_post_url(payload.final_url) != post_id:
-            raise ValueError("Reddit redirected to a different post identity")
-        return parse_reddit_post(payload.html, post_id, request.max_comments)
+        url = str(request.url)
+        parse_reddit_post_url(url)
+        payload = await self._post_payload(request.url, session, SitePlatform.REDDIT)
+        post = normalize_post(payload, url, max_comments=request.max_comments)
+        assert isinstance(post, RedditPostResult)
+        return post
 
     async def login_status(self, platform: SitePlatform) -> SiteLoginStatus:
         """Inspect one platform session through a harmless rendered home page."""
@@ -591,14 +675,14 @@ class SiteService:
         """Stop a platform task before its target request unless login is confirmed."""
         require_site_login(await self.login_status(platform))
 
-    async def _search_payload(self, url: str) -> BrowserFetchPayload:
+    async def _search_payload(self, url: str, selector: str) -> BrowserFetchPayload:
         """Load a rendered search or social page through the shared safe browser gateway."""
         return await self._browser.fetch_payload(
             BrowserReadRequest.model_validate(
                 {
                     "url": url,
                     "extract": ExtractMode.RAW,
-                    "wait_ms": 4_000,
+                    "wait_for": BrowserPageCondition(kind="selector_visible", value=selector),
                     "max_chars": 100_000,
                 }
             )

@@ -66,7 +66,9 @@ async def answer_pings(
             shutdown_received.set()
 
 
-async def run_mock_fetch_extension(manager: BridgeManager, connected: asyncio.Event) -> None:
+async def run_mock_fetch_extension(
+    manager: BridgeManager, connected: asyncio.Event, fetches: list[dict[str, object]]
+) -> None:
     """Emulate Chrome fetch plus an extension-initiated redirect policy callback."""
     installed = manager.installed
     if installed is None:
@@ -93,6 +95,7 @@ async def run_mock_fetch_extension(manager: BridgeManager, connected: asyncio.Ev
             if message.get("type") == "ping":
                 await websocket.send(json.dumps({"type": "pong", "id": message.get("id")}))
             elif message.get("type") == "browser.fetch":
+                fetches.append(message)
                 await websocket.send(
                     json.dumps(
                         {
@@ -499,7 +502,8 @@ async def test_fetch_request_and_redirect_policy_round_trip(tmp_path: Path) -> N
     manager = BridgeManager(settings, allow_public_url_policy())
     await manager.start()
     connected = asyncio.Event()
-    extension_task = asyncio.create_task(run_mock_fetch_extension(manager, connected))
+    fetches: list[dict[str, object]] = []
+    extension_task = asyncio.create_task(run_mock_fetch_extension(manager, connected, fetches))
     try:
         await asyncio.wait_for(connected.wait(), 2)
         payload = await manager.fetch(
@@ -510,6 +514,18 @@ async def test_fetch_request_and_redirect_policy_round_trip(tmp_path: Path) -> N
 
         assert payload.final_url == "https://redirect.example/final"
         assert payload.text == "Rendered after redirect"
+        await manager.fetch(BrowserReadRequest(session="research", wait_ms=0))
+        assert fetches[0]["args"] == {
+            "url": "https://example.com/start",
+            "extract": "text",
+            "wait_ms": 800,
+        }
+        assert fetches[1]["args"] == {
+            "session": "research",
+            "extract": "readability",
+            "wait_ms": 0,
+        }
+        assert isinstance(fetches[1]["deadline_ms"], int)
     finally:
         extension_task.cancel()
         await asyncio.gather(extension_task, return_exceptions=True)

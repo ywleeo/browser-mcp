@@ -329,7 +329,18 @@ class SiteAdapter(Protocol):
     async def execute(self, value: SiteInput, gateways: Gateways) -> SiteDocument: ...
 ```
 
-实现时不为了“统一”把所有站点参数塞进一个巨大的 `site_fetch` union schema。模型更容易正确调用小而明确的 MCP tools，因此对外继续采用 `douyin_search`、`douyin_video`、`xhs_search` 这类窄 schema；统一接口只存在于内部。
+默认 MCP 列表按操作组织。通用浏览器工具保留独立的输入和风险标注。帖子通过
+`browser_read(extract="structured")` 读取，`sites/posts.py` 按目标 URL 和内容 ID 校验身份，
+使用站点解析器生成 JSON，由浏览器快照库统一分页。会话读取和交互进入同一个标签页队列，
+不创建或导航标签页。原有知乎正文的分页合同继续由 `site_read_page` 提供。
+
+`mcp/site_tools.py` 将 `browser_search` 的单个 `source` 和筛选参数交给对应的请求模型校验。
+`site_video`、`site_comments`、`site_download` 和 `site_engagement` 按精确主机名选择适配器。
+操作之间保留独立的风险标注。平台校验、页面条件和数据解析由站点模块维护。
+
+`mcp/catalog.py` 在默认连接上只列出 21 个工具。旧客户端直接调用旧名称时才由 SDK 生成
+对应的校验模型，后续列表保持不变。指定分组时只注册原分组内的工具，关闭隐式别名。
+需要通过工具列表发现全部旧名称的客户端可以单独指定 `--toolsets legacy`。
 
 媒体下载同样保持站点隔离：各平台下载工具先调用自己的详情 adapter，只有
 经过平台 CDN allowlist 和公共地址策略验证的页面派生 URL 才进入共享 `MediaDownloader`。
@@ -337,7 +348,7 @@ class SiteAdapter(Protocol):
 文件原子发布；共享层不理解任一平台的页面结构、签名和评论逻辑。B 站的 DASH 轨道选择与
 FFmpeg 合并位于独立 `BilibiliMediaDownloader`，不会改变小红书或抖音下载合同。
 
-点赞与收藏也保持平台隔离：对外是四个窄工具，内部共享层只负责 allowlist、请求关联和一次性
+点赞与收藏通过 `site_engagement` 指定动作和目标状态。内部共享层只负责 allowlist、请求关联和一次性
 可信点击，不理解任何平台 selector。小红书的 `#like/#liked`、`#collect/#collected` 与抖音的
 `data-e2e-state` 判定全部留在各自扩展 adapter 中。
 
@@ -355,12 +366,41 @@ debugger，横幅随之消失。横幅一走，读取标签页也就没有理由
 `active: false` 打开、用完即关。`extension/background_tabs.js` 保留为只读标签页的唯一入口，只做
 一件事：登记本进程创建的标签页，bridge 断开时把 service worker 被回收后残留的标签页关掉。
 
-需要可信输入事件的视觉交互、评论采集与点赞收藏仍然 attach，横幅会出现：那些路径本来就要弹出可见
+需要可信输入事件的视觉交互、小红书评论采集与点赞收藏仍然 attach，横幅会出现：那些路径本来就要弹出可见
 窗口，用户知道 agent 正在操作页面。
 
 需要截图的视觉交互窗口不走这条路径：它必须可见才能捕获画面，仍使用自己的独立非聚焦窗口。
 
+小红书搜索首页继续使用非活动标签。请求第 2 页及以后时，隐藏标签会暂停列表渲染，
+因此适配器用一个非聚焦窗口展示结果，在同一标签滚动，并按页面自身发出的搜索请求页码识别响应。
+观察器只转发请求中的数字页码，不传递请求正文。标签按桥接端口登记，读取结束或桥接退出时释放。
+
 ### 6.2 评论采集的时间预算与续抓
+
+`site_comments` 和旧工具共用请求校验、返回格式与扩展中的 `comment_collector.js`。首次请求先完成
+登录检查，采集窗口在空白标签中登记响应监听，再导航一次到目标作品。采集器按评论区或弹窗
+可见条件等待，统一管理时间预算、输入顺序、去重和清理。`xhs_comments.js` 与 `douyin_comments.js`
+只实现页面动作、响应解析和完成条件。两站均可设置 `expand_replies=false` 跳过展开，
+保留页面自带的内嵌回复。续抓由扩展校验桥接端口、站点、作品和有效期，无需再导航到登录探测页。
+
+`extension/comment_overlay.js` 在首次输入前和每步渲染后检查遮挡。检测到弹窗时，扩展校验
+采集窗口与作品 URL，在原标签中截取视口，截图后再次校验。抖音仅在截图时临时连接调试器，
+小红书复用当前连接。扩展最多等待 1.2 秒复查，不点击弹窗。遮挡消失时原地继续，持续遮挡时
+返回 `blocked_reason=page_overlay`、当前批次和会话 ID，明确标记 `complete=false`。
+
+每批仅携带最后一次遮挡的图片。MCP 将其作为 `ImageContent` 发送，结构化字段 `overlay` 给出
+状态、图片是否可用以及读图报告和续抓指引。图片不进入 JSON 文本、会话镜像或日志。截图失败时
+仍保留进度，AI 应报告缺少证据并继续可独立完成的工作。普通视觉工具沿用动作后的截图，Chrome
+原生对话框以 `dialog` 元数据为准，因为此时返回的是对话框出现前的页面截图。
+
+在已连接 Chrome 的开发环境里，运行以下三个只读冒烟测试即可分别检查快照与搜索翻页、
+小红书评论与回复续抓、抖音不展开回复的续抓。脚本对比批次 ID 和累计数，仅输出计数。
+
+```bash
+uv run python scripts/smoke_real.py --site pagination
+uv run python scripts/smoke_real.py --site xhs-resume
+uv run python scripts/smoke_real.py --site douyin-resume
+```
 
 评论采集是没有可靠上界的滚动循环：热门作品要滚几分钟，长于任何 MCP 客户端的单次调用超时。
 因此单次调用不追求抓完，而是**限时**：`time_budget_seconds` 到点时采集挂起而不是失败，返回
@@ -369,8 +409,8 @@ Python 侧的 bridge 超时只是预算之外的一层硬保护（预算 + 15 �
 而不是采集慢，所以仍然是错误。
 
 会话状态属于扩展：`extension/comment_sessions.js` 只负责窗口/标签、去重集合、循环状态的
-存活、过期与恢复，不理解任何平台的 selector 或分页协议——小红书和抖音的采集循环各自持有
-自己的 `progress` 与 `loop` 对象，模块按引用保存。会话镜像到 `chrome.storage.session`，
+存活、过期与恢复。每次续抓复用该会话的 `progress` 与 `loop`，拒绝并发推进同一会话。
+续抓批次先展开内嵌回复，再按本批新增 ID 过滤，防止因根评论重复而漏掉新回复。会话镜像到 `chrome.storage.session`，
 service worker 被回收后仍能恢复续抓，或至少关掉 Chrome 还留着的采集窗口；闲置 5 分钟由
 alarm 清理，配对进程宣告退出时立即全部关闭。
 
@@ -469,7 +509,7 @@ httpx 的媒体下载不受影响，仍然逐跳校验重定向。
 - unpacked extension bundle。
 - pairing token。
 - build fingerprint / version metadata。
-- 用户通过 `xhs_download` 或 `douyin_download` 明确下载的媒体文件；默认位于 `downloads/`，
+- 用户通过 `site_download` 或对应旧名称明确下载的媒体文件；默认位于 `downloads/`，
   也可由调用方指定其他绝对目录。
 
 网页正文、DOM、XHR 和 snapshot 默认只驻留内存，进程退出即清除。

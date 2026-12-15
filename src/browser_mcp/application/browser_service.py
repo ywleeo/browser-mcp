@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
+from time import perf_counter
 from typing import Any, Protocol
 
 from browser_mcp.bridge import BridgeManager
@@ -29,6 +32,8 @@ from browser_mcp.models import (
 )
 from browser_mcp.security import LocalFilePolicy, PublicUrlPolicy
 from browser_mcp.snapshot import SnapshotStore
+
+LOGGER = logging.getLogger(__name__)
 
 
 class BrowserBridge(Protocol):
@@ -112,11 +117,20 @@ class BrowserService:
         """Return the open webpage tabs so an agent can resume work left in another tab."""
         return await self._bridge.list_tabs()
 
-    async def read(self, request: BrowserReadRequest) -> BrowserReadResult:
+    async def read(
+        self,
+        request: BrowserReadRequest,
+        normalize: Callable[[BrowserFetchPayload], str] | None = None,
+    ) -> BrowserReadResult:
         """Validate, fetch, extract, snapshot, and return the first bounded page."""
-        original_url = str(request.url)
+        started = perf_counter()
         payload = await self.fetch_payload(request)
-        content = await asyncio.to_thread(extract_content, payload, request.extract)
+        fetched = perf_counter()
+        if normalize is None:
+            content = await asyncio.to_thread(extract_content, payload, request.extract)
+        else:
+            content = await asyncio.to_thread(normalize, payload)
+        extracted = perf_counter()
         warnings = payload.warnings
         if payload.load_timed_out:
             warnings = (
@@ -124,8 +138,8 @@ class BrowserService:
                 "content is a rendered timeout snapshot.",
                 *warnings,
             )
-        return await self._snapshots.create(
-            url=original_url,
+        snapshot = await self._snapshots.create(
+            url=str(request.url) if request.url is not None else payload.final_url,
             final_url=payload.final_url,
             extract_mode=request.extract,
             load_timed_out=payload.load_timed_out,
@@ -133,10 +147,23 @@ class BrowserService:
             content=content,
             max_chars=request.max_chars,
         )
+        finished = perf_counter()
+        LOGGER.info(
+            "browser.read source=%s session=%s fetch_ms=%.0f extract_ms=%.0f "
+            "snapshot_ms=%.0f total_ms=%.0f",
+            "session" if request.session is not None else "url",
+            request.session,
+            (fetched - started) * 1000,
+            (extracted - fetched) * 1000,
+            (finished - extracted) * 1000,
+            (finished - started) * 1000,
+        )
+        return snapshot
 
     async def fetch_payload(self, request: BrowserReadRequest) -> BrowserFetchPayload:
         """Return a safety-validated raw payload for a site adapter without snapshot formatting."""
-        await self._url_policy.validate(str(request.url))
+        if request.url is not None:
+            await self._url_policy.validate(str(request.url))
         payload = await self._bridge.fetch(request)
         await self._url_policy.validate(payload.final_url)
         return payload
@@ -190,7 +217,7 @@ class BrowserService:
 
     async def upload(self, request: BrowserUploadRequest) -> BrowserVisualResult:
         """Attach authorized local files to one file input without a native picker."""
-        args = request.model_dump(exclude={"session"} if request.session is None else None)
+        args = request.model_dump(exclude_none=True, mode="json")
         # Resolve before dispatching: Chrome reads these paths itself, so an
         # unauthorized one must never reach the extension in the first place.
         args["paths"] = list(self._upload_policy.resolve(request.paths))

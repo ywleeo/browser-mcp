@@ -27,8 +27,14 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert (first.directory / "content_inject.js").is_file()
     assert (first.directory / "content_bridge.js").is_file()
     assert (first.directory / "douyin_content_inject.js").is_file()
+    assert (first.directory / "douyin_comments.js").is_file()
     assert (first.directory / "douyin_content_bridge.js").is_file()
+    assert (first.directory / "comment_collector.js").is_file()
+    assert (first.directory / "comment_overlay.js").is_file()
     assert (first.directory / "comment_sessions.js").is_file()
+    assert (first.directory / "interaction_confirmation.js").is_file()
+    assert (first.directory / "xhs_comments.js").is_file()
+    assert (first.directory / "xhs_search.js").is_file()
     assert (first.directory / "background_tabs.js").is_file()
     assert first.build_id in (first.directory / "build-info.js").read_text(encoding="utf-8")
     assert pairing["base_port"] == 17_880
@@ -133,11 +139,14 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "createImageBitmap(blob)" in background
     assert 'referenceAttribute = "data-browser-mcp-ref"' in background
     assert "crypto.randomUUID().slice(0, 8)" in background
-    assert 'document.querySelector(".note-scroller")' in background
+    collector = (first.directory / "comment_collector.js").read_text(encoding="utf-8")
+    xhs_comments = (first.directory / "xhs_comments.js").read_text(encoding="utf-8")
+    douyin_comments = (first.directory / "douyin_comments.js").read_text(encoding="utf-8")
+    assert 'document.querySelector(".note-scroller")' in xhs_comments
     assert 'type: "mouseWheel"' in background
-    assert "scrollerRect.left + scrollerRect.width / 2" in background
-    assert "wheelDelta * loop.scrollDirection" in background
-    assert "const DEFAULT_COMMENT_BUDGET_MS = 40000;" in background
+    assert "scrollerRect.left + scrollerRect.width / 2" in xhs_comments
+    assert "wheelDelta * loop.scrollDirection" in xhs_comments
+    assert "const DEFAULT_COMMENT_BUDGET_MS = 40000;" in collector
     assert 'from "./comment_sessions.js"' in background
     sessions = (first.directory / "comment_sessions.js").read_text(encoding="utf-8")
     assert "export function findCommentSession" in sessions
@@ -162,11 +171,12 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     # attachment is held, so ordinary reads must never attach: only the xhr capture may.
     assert 'const capturesXhr = extract === "xhr";' in background
     assert 'openBackgroundTab({ url: capturesXhr ? "about:blank" : url }, state.port)' in background
-    assert "if (ui.clicked === 0)" in background
-    assert "scroller.scrollTop = scroller.scrollHeight" not in background
-    assert "function readXhsNoteRuntimeState" in background
-    assert "window.__INITIAL_STATE__?.note?.noteDetailMap" in background
-    assert "func: readXhsNoteRuntimeState" in background
+    assert "if (!ui.clicked && adapter.scroll)" in collector
+    assert "scroller.scrollTop = scroller.scrollHeight" not in xhs_comments
+    xhs_note = (first.directory / "xhs_note.js").read_text(encoding="utf-8")
+    assert "function readXhsNoteRuntimeState" in xhs_note
+    assert "window.__INITIAL_STATE__?.note?.noteDetailMap" in xhs_note
+    assert "func: readXhsNoteRuntimeState" in xhs_note
     assert 'message.action === "comments"' in background
     assert 'message.type === "douyin.fetch"' in background
     assert 'message.type === "bilibili.fetch"' in background
@@ -190,15 +200,21 @@ def test_bundle_is_refreshed_while_pairing_token_stays_stable(tmp_path: Path) ->
     assert "async function dispatchTrustedPointClick" in background
     assert "the click was not retried" in background
     assert "Chrome did not create an isolated ${platform} engagement window" in background
-    assert '"https://www.xiaohongshu.com/explore",\n      "XHS"' in background
+    xhs_mutation = background.split("async function runXhsMutation", 1)[1].split(
+        "/** Navigate the real XHS search UI", 1
+    )[0]
+    assert "await executeTrustedClick(debuggerSession.target, live.point" in xhs_mutation
+    assert "await interactionTab(" in xhs_mutation
+    assert "createEngagementWindow(" not in xhs_mutation
     assert '"https://www.douyin.com/",\n      "Douyin"' in background
     assert "async function createEngagementWindow" in background
     assert "width: 1512" in background
     assert "height: 900" in background
     assert "function handleObservedDouyinResponse" in background
     assert "/general\\/search\\/stream" in background
-    assert "function runDouyinComments" in background
-    assert "Douyin rendered comment stream was not found" in background
+    assert "collectComments(douyinComments," in background
+    assert "collectComments(xhsComments," in background
+    assert "Douyin rendered comment stream was not found" in douyin_comments
 
     if os.name != "nt":
         token_mode = (tmp_path / "pairing-token").stat().st_mode & 0o777

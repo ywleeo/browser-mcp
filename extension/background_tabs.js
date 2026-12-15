@@ -19,15 +19,25 @@ const managedTabs = new Map();
 /** Create one inactive read tab in the user's current window, owned by one bridge port. */
 export async function openBackgroundTab(createProperties, port) {
   const tab = await chrome.tabs.create({ ...createProperties, active: false });
-  if (tab?.id != null) managedTabs.set(tab.id, port ?? null);
+  if (tab?.id != null) trackBackgroundTab(tab.id, port);
   return tab;
 }
 
-/** Close one read tab once its adapter is done with it. */
+/** Register a site-owned rendered tab for the same disconnect cleanup as ordinary reads. */
+export function trackBackgroundTab(tabId, port) {
+  managedTabs.set(tabId, port ?? null);
+}
+
+/** Close one read tab once its adapter is done with it and report whether Chrome removed it. */
 export async function closeBackgroundTab(tabId) {
-  if (tabId == null) return;
+  if (tabId == null) return false;
   managedTabs.delete(tabId);
-  await chrome.tabs.remove(tabId).catch(() => {});
+  try {
+    await chrome.tabs.remove(tabId);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Forget a tab Chrome or the user closed underneath us. */

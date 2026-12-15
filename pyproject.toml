@@ -37,15 +37,22 @@ packages = ["src/browser_mcp"]
 [tool.hatch.build.targets.wheel.force-include]
 "extension/background.js" = "browser_mcp/extension/background.js"
 "extension/background_tabs.js" = "browser_mcp/extension/background_tabs.js"
+"extension/comment_collector.js" = "browser_mcp/extension/comment_collector.js"
+"extension/comment_overlay.js" = "browser_mcp/extension/comment_overlay.js"
 "extension/comment_sessions.js" = "browser_mcp/extension/comment_sessions.js"
 "extension/content_bridge.js" = "browser_mcp/extension/content_bridge.js"
 "extension/content_inject.js" = "browser_mcp/extension/content_inject.js"
+"extension/douyin_comments.js" = "browser_mcp/extension/douyin_comments.js"
 "extension/douyin_content_bridge.js" = "browser_mcp/extension/douyin_content_bridge.js"
 "extension/douyin_content_inject.js" = "browser_mcp/extension/douyin_content_inject.js"
+"extension/interaction_confirmation.js" = "browser_mcp/extension/interaction_confirmation.js"
 "extension/interaction_upload.js" = "browser_mcp/extension/interaction_upload.js"
 "extension/manifest.json" = "browser_mcp/extension/manifest.json"
 "extension/options.html" = "browser_mcp/extension/options.html"
 "extension/options.js" = "browser_mcp/extension/options.js"
+"extension/xhs_comments.js" = "browser_mcp/extension/xhs_comments.js"
+"extension/xhs_note.js" = "browser_mcp/extension/xhs_note.js"
+"extension/xhs_search.js" = "browser_mcp/extension/xhs_search.js"
 "extension/zhihu_api.js" = "browser_mcp/extension/zhihu_api.js"
 
 [tool.pytest.ini_options]
